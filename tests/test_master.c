@@ -1,0 +1,121 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "master.h"
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#define TEST_PORT 18888
+
+/* --- helpers --- */
+
+/* Attempts a TCP connect to 127.0.0.1:port. Returns 0 on success. */
+static int try_connect(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    assert(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    close(fd);
+    return rc;
+}
+
+static Master *g_run_master;
+
+static void *run_master_thread(void *arg) {
+    (void)arg;
+    return (void *)(intptr_t)master_run(g_run_master);
+}
+
+/* --- slice 1: listen socket is up --- */
+
+static void test_start_allows_connect(void) {
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, &m) == 0);
+    assert(try_connect(TEST_PORT) == 0);
+    master_stop(&m);
+}
+
+/* --- slice 2: accepted connections are closed by the server --- */
+
+static void test_connection_is_accepted_and_closed(void) {
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, &m) == 0);
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(TEST_PORT);
+    assert(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    assert(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+
+    /* Run master_run on a helper thread, then verify the server accepted
+     * and closed its end (read returns EOF, not a timeout). */
+    g_run_master = &m;
+    pthread_t runner;
+    assert(pthread_create(&runner, NULL, run_master_thread, NULL) == 0);
+
+    struct timeval tv = {1, 0}; /* fail fast if the server never accepts */
+    assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+    char buf[1];
+    ssize_t n = read(fd, buf, sizeof(buf));
+
+    kill(getpid(), SIGTERM);
+    void *ret = NULL;
+    assert(pthread_join(runner, &ret) == 0);
+    assert((ssize_t)(intptr_t)ret == 0); /* graceful shutdown */
+    assert(n == 0); /* EOF: server accepted and closed the connection */
+
+    close(fd);
+    master_stop(&m);
+}
+
+/* --- slice 3: SIGINT also shuts down gracefully and closes all fds --- */
+
+static void test_sigint_shuts_down_and_releases_fds(void) {
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, &m) == 0);
+    assert(m.listen_fd >= 0 && m.signal_fd >= 0 && m.epfd >= 0);
+
+    g_run_master = &m;
+    pthread_t runner;
+    assert(pthread_create(&runner, NULL, run_master_thread, NULL) == 0);
+
+    /* Let the loop enter epoll_wait, then send SIGINT. */
+    struct timespec ts = {0, 50 * 1000 * 1000}; /* 50 ms */
+    nanosleep(&ts, NULL);
+    kill(getpid(), SIGINT);
+    void *ret = NULL;
+    assert(pthread_join(runner, &ret) == 0);
+    assert((ssize_t)(intptr_t)ret == 0);
+
+    /* master_run must not close fds itself; master_stop owns cleanup. */
+    assert(m.epfd >= 0);
+    master_stop(&m);
+    assert(m.listen_fd == -1 && m.signal_fd == -1 && m.epfd == -1);
+    /* Idempotent. */
+    master_stop(&m);
+}
+
+int main(void) {
+    test_start_allows_connect();
+    test_connection_is_accepted_and_closed();
+    test_sigint_shuts_down_and_releases_fds();
+    printf("test_master: all passed\n");
+    return 0;
+}
