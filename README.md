@@ -28,8 +28,8 @@ flowchart TB
 
     TUI -->|TCP・自訂二進位協定| MASTER
     BENCH -->|TCP・自訂二進位協定| MASTER
-    MASTER -->|SCM_RIGHTS 輪詢派發 client fd| W1
-    MASTER -->|SCM_RIGHTS 輪詢派發 client fd| WN
+    MASTER -->|SCM_RIGHTS least-assigned 派發 client fd| W1
+    MASTER -->|SCM_RIGHTS least-assigned 派發 client fd| WN
     MASTER -->|fork| WRITER
     W1 <-->|UDS socketpair・廣播路由| MASTER
     WN <-->|UDS socketpair・廣播路由| MASTER

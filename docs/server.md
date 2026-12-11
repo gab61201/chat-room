@@ -14,7 +14,7 @@ Master 啟動時 fork 出三類行程，各司其職：
 
 | 行程 | 數量 | 職責 | 明確**不做**的事 |
 |---|---|---|---|
-| **Master** | 1 | `accept()` 新連線、`SCM_RIGHTS` 輪詢派發 client fd、廣播路由、攔截 signal 做 graceful shutdown | 不 read/write 任何 client 位元組、不碰業務邏輯、不碰 SQLite |
+| **Master** | 1 | `accept()` 新連線、`SCM_RIGHTS` least-assigned 派發 client fd、廣播路由、攔截 signal 做 graceful shutdown | 不 read/write 任何 client 位元組、不碰業務邏輯、不碰 SQLite |
 | **Worker** | N = CPU 核心數（`sysconf(_SC_NPROCESSORS_ONLN)`，可由啟動參數覆蓋） | 各自 `epoll` 監看一批 client fd 與一條 UDS，負責封包解析、業務邏輯、回應、推播、心跳探測；每 Worker 連線上限見 §2.5 | 不直接寫 SQLite（改投寫入佇列） |
 | **Writer** | 1 | 獨佔 SQLite 連線，消化寫入佇列，批次 `INSERT + COMMIT` | 不接 client 連線、不處理廣播 |
 
@@ -63,7 +63,7 @@ Worker 一對 `socketpair`，子行程只保留自己那端並跑 `worker_run()`
 | 動作 | 誰做 |
 |---|---|
 | `accept()` 新連線 | Master |
-| 決定派給哪個 Worker（輪詢） | Master |
+| 決定派給哪個 Worker（§2.6 least-assigned） | Master |
 | **read 封包、解 header、驗 CRC** | **Worker**（`net_recv_packet()`） |
 | 業務邏輯、查房間、組回應 | Worker |
 | `write()` 回應給 client | Worker |
@@ -156,14 +156,35 @@ epoll + signalfd + 预留）。
   其中 `cap_ram = RAM × 0.5 ÷ N ÷ 每连线成本`，拐点来自连线数扫描（100 → 1k → 4k
   → …）的 p99 latency 劣化点。cap 届时做成启动参数。
 
+### 2.6 派工選擇規則（已定案：least-assigned + 輪詢指標 tie-break）
+
+Master 派 fd 時不走固定順序輪轉，而是挑 `assigned[i]` 最小的 Worker（計數器同步
+規則見 §2.4），數值並列時用既存的輪詢指標 `rr_next` 決定：從 `rr_next` 起向前掃描、
+先遇到者贏，派完令 `rr_next = (best + 1) % N`。
+
+三個性質：
+
+- 冷啟動（計數全 0、尚無關閉通知）時派發序列等價於純輪詢；
+- 連線批次關閉（事件②）時立即回填計數掉下去的 Worker，而非沿死指標繼續派；
+- 配額檢查退化為一行：`min(assigned[i]) >= per_worker_cap` 等價於全員額滿，此時
+  停派、由 listen backlog 擋新連線（§2.5「Master 停派」）。
+
+代價是 O(N) 掃描（N = 核心數），對比每次派發的 `accept()` + `sendmsg(SCM_RIGHTS)`
+兩次 syscall 可忽略不計。計數 stale（關閉通知批次合併）只影響選擇公平性、不影響
+正確性，理由同 §2.4「關鍵性質」。
+
 ---
 
 ## 3. Worker
 
 **實做狀態（骨架）**：`server/src/worker.c` 已提供 `worker_start()` / `worker_run()` /
-`worker_stop()`（`tests/test_worker.c`）：epoll 迴圈監看一條 UDS，對端關閉（EOF）即
-乾淨退出，收到的位元組目前一律丟棄。client fd 表、封包解析、業務邏輯與心跳 deadline
-留待後續單位；Master 的 socketpair 建立、fork 派工與 waitpid 回收亦尚未實做。
+`worker_stop()`（`tests/test_worker.c`）。UDS 可讀時以 `recvmsg` 收取 Master 經 SCM_RIGHTS 派發的
+client fd，加入同一個 epoll 監看；client fd 讀到 EOF（或硬錯誤）
+即 close，並借同一條 UDS 向 Master 回報關閉計數（§2.4 事件②，訊息格式見
+`server/include/ipc.h` 的 `worker_msg_t`）；UDS 對端關閉（Master 關機或死亡）即乾淨
+退出。通知失敗時 Worker 直接結束，由 Master 的事件③重置配額自愈。收到的 client
+位元組目前一律丟棄；封包解析、業務邏輯、心跳 deadline 與 client fd 表留待後續單位。
+Master 端的派發與配額計數（§2.6）尚未實做。
 
 ### 3.1 epoll 迴圈
 
@@ -379,3 +400,4 @@ UDS fd 確實成為瓶頸再改；現在就上 C 的 N² mesh 屬於過度設計
 | 6 | Writer 退出時的 flush 策略 | §6 | 需定是「清空佇列才退出」還是「限時 flush」 |
 | 7 | 封鎖表的封鎖時長與解鎖方式 | §4.1 | **已定案**：以 account id 為 key，封鎖 60 秒後由 `shm_is_blocked` 惰性清除（見 [shm.md](shm.md) §4） |
 | 8 | SQLite 的 `synchronous` 模式 | §5.4 | `NORMAL` 與 `FULL` 的 durability / 吞吐取捨待實測決定 |
+| 9 | 派工選擇規則 | §2.6 | **已定案**：least-assigned（挑 `assigned[i]` 最小 + 輪詢指標 tie-break）；冷啟動等價純輪詢，配額檢查退化為 `min >= cap` |
