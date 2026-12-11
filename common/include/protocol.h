@@ -18,9 +18,14 @@ typedef enum {
     PROTO_ERR_TOO_LARGE     = -6
 } ProtoError;
 
+/* Direction convention: only server-initiated packets travel S->C; every
+ * other opcode is Client-initiated (C->S) with a server response (S->C).
+ * Heartbeat is server-driven so the server owns session teardown (see
+ * docs/packet.md 4.2.1). Server-initiated packets carry seq = 0;
+ * responders echo the requester's seq. */
 typedef enum {
-    OP_PING             = 0x0001,
-    OP_PONG             = 0x0002,
+    OP_PING             = 0x0001, /* S->C: server liveness probe, empty payload */
+    OP_PONG             = 0x0002, /* C->S: reply to OP_PING, empty payload */
     OP_SERVER_INFO_REQ  = 0x0010,
     OP_SERVER_INFO_RESP = 0x0011,
     OP_REGISTER_REQ     = 0x0020,
