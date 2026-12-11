@@ -4,6 +4,9 @@ LDFLAGS :=
 
 BUILD_DIR := build
 LIB_NAME  := $(BUILD_DIR)/libchatnet.a
+THIRD_PARTY_DIR := third_party/sqlite
+# Vendored amalgamation: build it without -Wall -Wextra -Werror.
+TP_CFLAGS := -std=c11 -O2
 
 COMMON_SRCS := common/src/protocol.c common/src/net.c common/src/log.c
 COMMON_OBJS := $(patsubst common/src/%.c,$(BUILD_DIR)/common_%.o,$(COMMON_SRCS))
@@ -11,7 +14,7 @@ COMMON_OBJS := $(patsubst common/src/%.c,$(BUILD_DIR)/common_%.o,$(COMMON_SRCS))
 SERVER_SRCS := server/src/shm.c server/src/master.c server/src/worker.c server/src/session.c
 SERVER_OBJS := $(patsubst server/src/%.c,$(BUILD_DIR)/server_%.o,$(SERVER_SRCS))
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db
 
 .PHONY: all test clean
 
@@ -44,6 +47,16 @@ $(BUILD_DIR)/test_worker: tests/test_worker.c $(SERVER_OBJS) | $(BUILD_DIR)
 $(BUILD_DIR)/test_session: tests/test_session.c $(BUILD_DIR)/server_session.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include $< $(BUILD_DIR)/server_session.o $(LDFLAGS) -o $@
 
+# Vendored SQLite amalgamation (docs/db.md §2.1 option B).
+$(BUILD_DIR)/third_party_sqlite.o: $(THIRD_PARTY_DIR)/sqlite3.c | $(BUILD_DIR)
+	$(CC) $(TP_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/server_db.o: server/src/db.c $(THIRD_PARTY_DIR)/sqlite3.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) -c $< -o $@
+
+$(BUILD_DIR)/test_db: tests/test_db.c $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LDFLAGS) -lcrypt -lm -ldl -o $@
+
 test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_protocol
 	./$(BUILD_DIR)/test_net
@@ -52,6 +65,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_master
 	./$(BUILD_DIR)/test_worker
 	./$(BUILD_DIR)/test_session
+	./$(BUILD_DIR)/test_db
 
 clean:
 	rm -rf $(BUILD_DIR)
