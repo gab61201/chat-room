@@ -156,6 +156,11 @@ epoll + signalfd + 预留）。
 
 ## 3. Worker
 
+**實做狀態（骨架）**：`server/src/worker.c` 已提供 `worker_start()` / `worker_run()` /
+`worker_stop()`（`tests/test_worker.c`）：epoll 迴圈監看一條 UDS，對端關閉（EOF）即
+乾淨退出，收到的位元組目前一律丟棄。client fd 表、封包解析、業務邏輯與心跳 deadline
+留待後續單位；Master 的 socketpair 建立、fork 派工與 waitpid 回收亦尚未實做。
+
 ### 3.1 epoll 迴圈
 
 每個 Worker 維護一張 client fd 表，並在**每次迴圈前重算最短 deadline**：
