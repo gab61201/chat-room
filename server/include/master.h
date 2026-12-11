@@ -12,6 +12,10 @@
 #define MASTER_SHM_NAME        "/chat_shm"
 #define MASTER_SHM_ACCOUNT_CAP 1024U
 
+/* SQLite file each Worker opens after fork (WAL mode: concurrent
+ * connections to one file are fine; docs/worker_integration.md §2.4). */
+#define MASTER_DB_PATH         "./build/chat.db"
+
 /* Accumulation cap for one Worker's UDS receive buffer: worker_msg_t is
  * 8 bytes, so this only guards against a misbehaving peer. */
 #define MASTER_UDS_RX_CAP 64

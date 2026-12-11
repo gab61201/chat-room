@@ -11,8 +11,13 @@ TP_CFLAGS := -std=c11 -O2
 COMMON_SRCS := common/src/protocol.c common/src/net.c common/src/log.c
 COMMON_OBJS := $(patsubst common/src/%.c,$(BUILD_DIR)/common_%.o,$(COMMON_SRCS))
 
-SERVER_SRCS := server/src/shm.c server/src/master.c server/src/worker.c server/src/session.c
+SERVER_SRCS := server/src/shm.c server/src/master.c server/src/worker.c server/src/session.c server/src/db.c server/src/dispatch.c
 SERVER_OBJS := $(patsubst server/src/%.c,$(BUILD_DIR)/server_%.o,$(SERVER_SRCS))
+# Full dependency closure for tests linking master/worker objects: master
+# and worker now pull in db, dispatch, session, vendored sqlite and
+# libchatnet (net/protocol).
+SERVER_TEST_OBJS := $(BUILD_DIR)/server_master.o $(BUILD_DIR)/server_worker.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME)
+SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 
 TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch
 
@@ -35,14 +40,14 @@ $(BUILD_DIR)/server_%.o: server/src/%.c | $(BUILD_DIR)
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_shm: tests/test_shm.c $(SERVER_OBJS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Iserver/include $< $(SERVER_OBJS) $(LDFLAGS) -pthread -o $@
+$(BUILD_DIR)/test_shm: tests/test_shm.c $(SERVER_TEST_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(SERVER_TEST_OBJS) $(LDFLAGS) $(SERVER_TEST_LDLIBS) -o $@
 
-$(BUILD_DIR)/test_master: tests/test_master.c $(SERVER_OBJS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Iserver/include $< $(SERVER_OBJS) $(LDFLAGS) -pthread -o $@
+$(BUILD_DIR)/test_master: tests/test_master.c $(SERVER_TEST_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(SERVER_TEST_OBJS) $(LDFLAGS) $(SERVER_TEST_LDLIBS) -o $@
 
-$(BUILD_DIR)/test_worker: tests/test_worker.c $(SERVER_OBJS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Iserver/include $< $(SERVER_OBJS) $(LDFLAGS) -pthread -o $@
+$(BUILD_DIR)/test_worker: tests/test_worker.c $(SERVER_TEST_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(SERVER_TEST_OBJS) $(LDFLAGS) $(SERVER_TEST_LDLIBS) -o $@
 
 $(BUILD_DIR)/test_session: tests/test_session.c $(BUILD_DIR)/server_session.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include $< $(BUILD_DIR)/server_session.o $(LDFLAGS) -o $@

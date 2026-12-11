@@ -55,10 +55,13 @@ CREATE TABLE IF NOT EXISTS accounts (
 ```
 
 - DB 檔路徑由呼叫端傳入（如 `build/chat.db`），程式不假設固定位置。
-- 連線參數（open 時設定）：`PRAGMA journal_mode=WAL`、
-  `PRAGMA busy_timeout=5000`（多行程寫入時的等待上限）、
-  `PRAGMA synchronous=NORMAL`（server.md §5.4 待決事項 #8 的預設，
-  bench 後可調）。
+- 連線參數（open 時設定）：`PRAGMA busy_timeout=5000`、
+  `PRAGMA journal_mode=WAL`、`PRAGMA synchronous=NORMAL`
+  （server.md §5.4 待決事項 #8 的預設，bench 後可調）。
+  **順序不可顛倒**：`busy_timeout` 必須在 `journal_mode=WAL` 之前——
+  WAL 切換需獨佔鎖，未設 timeout 時多 Worker 併發 open 同一檔，
+  落敗者會直接 SQLITE_BUSY 失敗（實做時實測教訓，見
+  docs/worker_integration.md §6）。
 
 ## 4. 介面規格
 

@@ -88,10 +88,15 @@ int db_open(const char *path, Db **out) {
     }
 
     /* Pragmas from docs/db.md §3. synchronous stays NORMAL pending the
-     * chat-bench decision (server.md §7 item 8). */
-    int rc = exec_no_rows(h, "PRAGMA journal_mode=WAL;");
+     * chat-bench decision (server.md §7 item 8).
+     *
+     * Order matters: busy_timeout BEFORE journal_mode=WAL. Switching to
+     * WAL needs an exclusive lock; with several Workers opening the same
+     * file concurrently, an unset timeout makes the loser fail immediately
+     * with SQLITE_BUSY instead of waiting. */
+    int rc = exec_no_rows(h, "PRAGMA busy_timeout=5000;");
     if (rc == DB_OK) {
-        rc = exec_no_rows(h, "PRAGMA busy_timeout=5000;");
+        rc = exec_no_rows(h, "PRAGMA journal_mode=WAL;");
     }
     if (rc == DB_OK) {
         rc = exec_no_rows(h, "PRAGMA synchronous=NORMAL;");

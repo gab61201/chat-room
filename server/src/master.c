@@ -5,6 +5,7 @@
 
 #include "worker.h"
 #include "ipc.h"
+#include "db.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -217,8 +218,23 @@ int master_start(const char *host, uint16_t port, int n_workers,
                 close(out->listen_fd);
                 close(out->signal_fd);
                 close(out->epfd);
+
+                /* Build the business context (docs/worker_integration.md
+                 * §2.4): attach the Master's shm region, open a private
+                 * DB connection (WAL), then hand over to the Worker. */
+                shm_global_t *wshm = NULL;
+                if (shm_attach(MASTER_SHM_NAME, &wshm) != SHM_OK) _exit(2);
+                Db *wdb = NULL;
+                if (db_open(MASTER_DB_PATH, &wdb) != DB_OK) _exit(2);
+                db_init_schema(wdb);
+
                 Worker w;
-                if (worker_start(sv[1], &w) != 0) _exit(2);
+                DispatchCtx ctx;
+                ctx.client_fd = -1;
+                ctx.db = wdb;
+                ctx.shm = wshm;
+                ctx.sessions = &w.sessions; /* worker_start validates */
+                if (worker_start(sv[1], &ctx, &w) != 0) _exit(2);
                 _exit(worker_run(&w) == 0 ? 0 : 3);
             }
             out->worker_pids[i] = pid;

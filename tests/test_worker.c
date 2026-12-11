@@ -1,9 +1,13 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
-#include "ipc.h"
 #include "worker.h"
 
+#include "ipc.h"
+#include "net.h"
+
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -11,18 +15,65 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define E2E_SHM  "/chat_worker_e2e_test"
+#define E2E_DB   "./build/test_worker_e2e.db"
+#define CHILD_DB "./build/test_worker_child.db"
+
+/* --- shared harness: real shm + real DB --- */
+
+static shm_global_t *g_shm;
+static Db *g_db;
+
+static void harness_setup(void) {
+    shm_destroy(E2E_SHM);
+    unlink(E2E_DB);
+    unlink(E2E_DB "-wal");
+    unlink(E2E_DB "-shm");
+    unlink(CHILD_DB);
+    unlink(CHILD_DB "-wal");
+    unlink(CHILD_DB "-shm");
+
+    assert(shm_create(E2E_SHM, 64, &g_shm) == SHM_OK);
+    assert(db_open(E2E_DB, &g_db) == DB_OK);
+    assert(db_init_schema(g_db) == DB_OK);
+}
+
+static void harness_teardown(void) {
+    db_close(g_db);
+    shm_detach(g_shm);
+    shm_destroy(E2E_SHM);
+    unlink(E2E_DB);
+    unlink(E2E_DB "-wal");
+    unlink(E2E_DB "-shm");
+    unlink(CHILD_DB);
+    unlink(CHILD_DB "-wal");
+    unlink(CHILD_DB "-shm");
+}
+
 /* --- helpers --- */
 
 /* Forks a child that owns own_fd (closes other_fd), runs the worker loop
- * and exits with worker_run's status: 0 = graceful, 2 = start failed,
- * 3 = run failed. Returns the child pid. */
+ * with a real DispatchCtx and exits with the worker status: 0 = graceful,
+ * 2 = start failed, 3 = run failed. Returns the child pid. */
 static pid_t fork_worker(int own_fd, int other_fd) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
         close(other_fd); /* not ours */
+        Db *cdb = NULL;
+        if (db_open(CHILD_DB, &cdb) != DB_OK) {
+            _exit(2);
+        }
+        db_init_schema(cdb);
         Worker w;
-        if (worker_start(own_fd, &w) != 0) _exit(2);
+        DispatchCtx ctx;
+        ctx.client_fd = -1;
+        ctx.db = cdb;
+        ctx.shm = g_shm;      /* inherited mapping of the same region */
+        ctx.sessions = &w.sessions; /* worker_start fills this table in */
+        if (worker_start(own_fd, &ctx, &w) != 0) {
+            _exit(2);
+        }
         _exit(worker_run(&w) == 0 ? 0 : 3);
     }
     return pid;
@@ -34,8 +85,6 @@ static void reap_ok(pid_t pid) {
     assert(WIFEXITED(status));
     assert(WEXITSTATUS(status) == 0);
 }
-
-/* --- "master simulator" helpers --- */
 
 /* Send one fd over a UDS via SCM_RIGHTS. The 1-byte dummy payload is
  * required: control data without payload data may not wake the receiver
@@ -82,6 +131,71 @@ static void read_msg(int uds, worker_msg_t *out) {
     }
 }
 
+/* --- client-side packet helpers --- */
+
+static uint16_t rd_u16(const uint8_t *p) {
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static uint32_t rd_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Build "len (u16 BE) + bytes" string field. Returns bytes written. */
+static uint32_t put_str(uint8_t *buf, const char *s) {
+    size_t len = strlen(s);
+    buf[0] = (uint8_t)(len >> 8);
+    buf[1] = (uint8_t)(len & 0xFF);
+    memcpy(buf + 2, s, len);
+    return (uint32_t)len + 2;
+}
+
+static void send_pkt(int fd, uint16_t opcode, uint16_t seq,
+                     const uint8_t *payload, uint32_t len) {
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_MAX_PAYLOAD];
+    int n = proto_encode(buf, sizeof(buf), opcode, seq, payload, len);
+    assert(n > 0);
+    assert(net_send_all(fd, buf, (size_t)n) == 0);
+}
+
+/* --- in-process worker (pthread) for business-path tests --- */
+
+typedef struct {
+    int master_uds; /* our end of the socketpair: master simulator */
+    Worker w;
+    pthread_t tid;
+} InProc;
+
+static void *runner_fn(void *arg) {
+    Worker *w = (Worker *)arg;
+    worker_run(w);
+    return NULL;
+}
+
+static void inproc_start(InProc *p) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    p->master_uds = sv[0];
+
+    DispatchCtx ctx;
+    ctx.client_fd = -1;
+    ctx.db = g_db;
+    ctx.shm = g_shm;
+    ctx.sessions = &p->w.sessions; /* must match the worker's own table */
+    assert(worker_start(sv[1], &ctx, &p->w) == 0);
+
+    assert(pthread_create(&p->tid, NULL, runner_fn, &p->w) == 0);
+}
+
+/* Closing the master end makes the worker see UDS EOF and exit; then
+ * joins the thread and releases fds. */
+static void inproc_stop(InProc *p) {
+    close(p->master_uds);
+    assert(pthread_join(p->tid, NULL) == 0);
+    worker_stop(&p->w);
+}
+
 /* --- slice 1: peer closing the socketpair (EOF) shuts the worker down --- */
 
 static void test_eof_shuts_worker_down(void) {
@@ -119,7 +233,12 @@ static void test_stop_releases_fds_and_is_idempotent(void) {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
 
     Worker w;
-    assert(worker_start(sv[1], &w) == 0);
+    DispatchCtx ctx;
+    ctx.client_fd = -1;
+    ctx.db = g_db;
+    ctx.shm = g_shm;
+    ctx.sessions = &w.sessions;
+    assert(worker_start(sv[1], &ctx, &w) == 0);
     worker_stop(&w);
     assert(w.uds_fd == -1 && w.epfd == -1);
     worker_stop(&w); /* idempotent */
@@ -155,9 +274,9 @@ static void test_receive_fd_and_notify_on_close(void) {
     reap_ok(pid);
 }
 
-/* --- slice 5: inbound data on a client fd is discarded; loop survives --- */
+/* --- slice 5: a full garbage header gets PROTO_ERR, then close notice --- */
 
-static void test_client_data_discarded_then_notify(void) {
+static void test_garbage_header_proto_err_then_notify(void) {
     int sv[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
 
@@ -169,16 +288,31 @@ static void test_client_data_discarded_then_notify(void) {
     send_fd(sv[0], client[0]);
     close(client[0]);
 
-    const char hello[] = "hello";
-    assert(write(client[1], hello, sizeof(hello)) == (ssize_t)sizeof(hello));
+    /* 14 bytes with a wrong magic: a complete but invalid header */
+    uint8_t garbage[PROTO_HEADER_SIZE];
+    memset(garbage, 0xAB, sizeof(garbage));
+    assert(write(client[1], garbage, sizeof(garbage)) ==
+           (ssize_t)sizeof(garbage));
 
-    close(client[1]); /* EOF after data: still exactly one notice */
+    /* Best-effort PROTO_ERR response, seq = 0 (header untrustworthy) */
+    PacketHeader hdr;
+    uint8_t resp[256];
+    int n = net_recv_packet(client[1], &hdr, resp, sizeof(resp));
+    assert(n > 0);
+    assert(hdr.opcode == OP_ERROR_RESP);
+    assert(hdr.seq == 0);
+    assert(rd_u16(resp) == 1); /* PROTO_ERR */
 
+    /* Then the worker hangs up: EOF on the client side */
+    assert(read(client[1], resp, 1) == 0);
+
+    /* And the close is reported to the Master */
     worker_msg_t msg;
     read_msg(sv[0], &msg);
     assert(msg.type == WORKER_MSG_CONNECTIONS_CLOSED);
     assert(msg.count == 1);
 
+    close(client[1]);
     close(sv[0]);
     reap_ok(pid);
 }
@@ -216,13 +350,174 @@ static void test_two_clients_notify_per_close(void) {
     reap_ok(pid);
 }
 
+/* --- slice 7: registration end-to-end through the worker loop --- */
+
+static void test_register_e2e(void) {
+    InProc p;
+    inproc_start(&p);
+
+    int client[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, client) == 0);
+    send_fd(p.master_uds, client[0]);
+    close(client[0]);
+
+    uint8_t payload[256];
+    uint32_t n = 0;
+    n += put_str(payload + n, "alice");
+    n += put_str(payload + n, "secret1");
+    n += put_str(payload + n, "Alice");
+    send_pkt(client[1], OP_REGISTER_REQ, 1, payload, n);
+
+    PacketHeader hdr;
+    uint8_t resp[256];
+    int got = net_recv_packet(client[1], &hdr, resp, sizeof(resp));
+    assert(got > 0);
+    assert(hdr.opcode == OP_REGISTER_RESP);
+    assert(hdr.seq == 1);
+    assert(rd_u16(resp) == 0);     /* OK */
+    assert(rd_u32(resp + 2) == 1); /* user_id */
+
+    /* cleanup: disconnect, expect the close notice, stop the worker */
+    close(client[1]);
+    worker_msg_t msg;
+    read_msg(p.master_uds, &msg);
+    assert(msg.count == 1);
+    inproc_stop(&p);
+}
+
+/* --- slice 8: login end-to-end, then authorized-but-unimplemented op --- */
+
+static void test_login_e2e_then_auth_routing(void) {
+    InProc p;
+    inproc_start(&p);
+
+    int client[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, client) == 0);
+    send_fd(p.master_uds, client[0]);
+    close(client[0]);
+
+    PacketHeader hdr;
+    uint8_t resp[256];
+
+    /* register */
+    uint8_t payload[256];
+    uint32_t n = 0;
+    n += put_str(payload + n, "carol");
+    n += put_str(payload + n, "pw-123");
+    n += put_str(payload + n, "Carol");
+    send_pkt(client[1], OP_REGISTER_REQ, 1, payload, n);
+    assert(net_recv_packet(client[1], &hdr, resp, sizeof(resp)) > 0);
+    assert(rd_u16(resp) == 0);
+
+    /* login */
+    n = 0;
+    n += put_str(payload + n, "carol");
+    n += put_str(payload + n, "pw-123");
+    send_pkt(client[1], OP_LOGIN_REQ, 2, payload, n);
+    assert(net_recv_packet(client[1], &hdr, resp, sizeof(resp)) > 0);
+    assert(hdr.opcode == OP_LOGIN_RESP);
+    assert(rd_u16(resp) == 0);
+    assert(rd_u32(resp + 2) == 1);
+    uint16_t ulen = rd_u16(resp + 6);
+    assert(ulen == 5 && memcmp(resp + 8, "Carol", 5) == 0);
+
+    /* logged in but unimplemented op: INTERNAL_ERROR, connection kept */
+    send_pkt(client[1], OP_ROOM_LIST_REQ, 3, NULL, 0);
+    assert(net_recv_packet(client[1], &hdr, resp, sizeof(resp)) > 0);
+    assert(hdr.opcode == OP_ERROR_RESP);
+    assert(hdr.seq == 3);
+    assert(rd_u16(resp) == 5); /* INTERNAL_ERROR */
+
+    close(client[1]);
+    worker_msg_t msg;
+    read_msg(p.master_uds, &msg);
+    inproc_stop(&p);
+}
+
+/* --- slice 9: garbage -> PROTO_ERR then hangup, in-process variant --- */
+
+static void test_garbage_e2e(void) {
+    InProc p;
+    inproc_start(&p);
+
+    int client[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, client) == 0);
+    send_fd(p.master_uds, client[0]);
+    close(client[0]);
+
+    uint8_t garbage[PROTO_HEADER_SIZE];
+    memset(garbage, 0xCD, sizeof(garbage));
+    assert(write(client[1], garbage, sizeof(garbage)) ==
+           (ssize_t)sizeof(garbage));
+
+    PacketHeader hdr;
+    uint8_t resp[256];
+    int got = net_recv_packet(client[1], &hdr, resp, sizeof(resp));
+    assert(got > 0);
+    assert(hdr.opcode == OP_ERROR_RESP);
+    assert(rd_u16(resp) == 1); /* PROTO_ERR */
+
+    /* hangup: EOF */
+    assert(read(client[1], resp, 1) == 0);
+
+    worker_msg_t msg;
+    read_msg(p.master_uds, &msg);
+    assert(msg.count == 1);
+
+    close(client[1]);
+    inproc_stop(&p);
+}
+
+/* --- slice 10: sessions table mismatch is rejected at start --- */
+
+static void test_sessions_mismatch_rejected(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    Worker other;
+    DispatchCtx ctx;
+    ctx.client_fd = -1;
+    ctx.db = g_db;
+    ctx.shm = g_shm;
+    ctx.sessions = &other.sessions; /* a different table than the Worker's */
+
+    Worker w;
+    assert(worker_start(sv[1], &ctx, &w) != 0);
+    /* worker_start must not leak on failure: epfd/uds released */
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
+    harness_setup();
+
     test_eof_shuts_worker_down();
     test_data_then_eof_shuts_worker_down();
     test_stop_releases_fds_and_is_idempotent();
     test_receive_fd_and_notify_on_close();
-    test_client_data_discarded_then_notify();
+    test_garbage_header_proto_err_then_notify();
     test_two_clients_notify_per_close();
+
+    /* Business-path tests need a pristine DB and shm: user ids and
+     * counters must not leak between slices. */
+    harness_teardown();
+    harness_setup();
+    test_register_e2e();
+
+    harness_teardown();
+    harness_setup();
+    test_login_e2e_then_auth_routing();
+
+    harness_teardown();
+    harness_setup();
+    test_garbage_e2e();
+
+    harness_teardown();
+    harness_setup();
+    test_sessions_mismatch_rejected();
+
+    harness_teardown();
     printf("test_worker: all passed\n");
     return 0;
 }
