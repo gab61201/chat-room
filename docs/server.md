@@ -15,7 +15,7 @@ Master 啟動時 fork 出三類行程，各司其職：
 | 行程 | 數量 | 職責 | 明確**不做**的事 |
 |---|---|---|---|
 | **Master** | 1 | `accept()` 新連線、`SCM_RIGHTS` 輪詢派發 client fd、廣播路由、攔截 signal 做 graceful shutdown | 不 read/write 任何 client 位元組、不碰業務邏輯、不碰 SQLite |
-| **Worker** | N | 各自 `epoll` 監看一批 client fd 與一條 UDS，負責封包解析、業務邏輯、回應、推播、心跳探測 | 不直接寫 SQLite（改投寫入佇列） |
+| **Worker** | N = CPU 核心數（`sysconf(_SC_NPROCESSORS_ONLN)`，可由啟動參數覆蓋） | 各自 `epoll` 監看一批 client fd 與一條 UDS，負責封包解析、業務邏輯、回應、推播、心跳探測；每 Worker 連線上限見 §2.5 | 不直接寫 SQLite（改投寫入佇列） |
 | **Writer** | 1 | 獨佔 SQLite 連線，消化寫入佇列，批次 `INSERT + COMMIT` | 不接 client 連線、不處理廣播 |
 
 派工關係：
@@ -80,17 +80,74 @@ Master 也不會成為吞吐瓶頸。
 Prefork 的全部意義就是把 socket I/O 攤到多核心，這個模型把它收回單一行程，等於自己拆掉
 架構的立足點；而且它**也解決不了廣播**——Master 還是要 write 每一個推播對象。
 
-### 2.4 fd 派發的失敗路徑（待定）
+### 2.4 fd 派發的失敗路徑（已定案：Master 配額制）
 
 `SCM_RIGHTS` 的寫入在 Worker 忙碌時可能額滿；而 fd 一經送出，Master 就不再持有它
 （注意：`SCM_RIGHTS` 是**複製** fd，Master 技術上可以選擇自己留一份）。
 
 Worker 拒收（例如已達單行程連線上限）時若沒有歸還機制，這條連線會直接洩漏。
-兩個可選方向，實做前需定案（見 §6）：
+兩個可選方向：
 
 - **A**：定義明確的拒絕訊號，讓 Worker 把 fd 歸還給 Master `close()`。
 - **B**：改由 Master 自己控管每 Worker 配額（Master 已知派過幾個），無條件相信 Worker，
-  Worker 端不設上限。實做簡單，但配額只能粗估。
+  Worker 端不設上限。
+
+**決策：採 B**。理由：
+
+- A 的歸還路徑本身會失敗（Worker 收到 fd 後才發現額滿、歸還途中 Worker 掛了），
+  洩漏只是從「派發時」搬到「歸還時」；B 把決策點全部留在 Master 單點，沒有分布式一致性問題。
+- 「派發前問 Worker 要現在幾條連線」不可行：查詢到派發之間有 TOCTOU 空檔，且每條
+  新連線多一次 UDS 往返，把派發吞吐砍半。
+
+#### Master 計數器的同步規則
+
+Master 維護 `assigned[N]`（每 Worker 當前配額占用），**不查詢 Worker，只靠三個事件同步**：
+
+| 事件 | `assigned[i]` 變化 | 如何得知 |
+|---|---|---|
+| ① 派 fd 給 Worker i | +1 | Master 自己派發時累加 |
+| ② Worker i 回報「連線關閉」 | -n（可批次合併） | 既有 UDS IPC 消息搭便車：Worker 本就需要在連線關閉時通知 Master（shm `online_users` 減 1、房間成員名單更新），同一條消息攜帶關閉計數即可，非新增協議 |
+| ③ Worker i process 死亡 | 重置為 0 | Master epoll 監看每條 Worker UDS，讀到 EOF/`EPOLLHUP` 是 process 死亡的確定性信號；該 Worker 手上所有連線隨process 死亡，重置是事实而非估算 |
+
+Worker 侧連線關閉的三個時機（client 送 FIN、心跳判定死連線、shutdown）都走事件②；
+若 Worker 自己的 fd 表真被填滿（配額已擋住，理論上不應該），close 該 fd 並经事件②
+通知 Master 減數，語意是「配額同步」而非「歸還」。
+
+**關鍵性質**：計數器的定位是 admission control / 負載均衡的依據，**不是正確性來源**：
+
+- 高估 → 少派給這個 Worker，僅影響負載公平；
+- 低估 → Worker 端 fd 表上限 + 事件②的通知會把它拉回；
+- 派發瞬間 client 恰好斷開的 ±1 競態無害；
+- 事件③保證計數器不會永久漂移：没有任何路徑能讓它錯下去。
+
+---
+
+### 2.5 Worker 數與每 Worker 連線上限（已定案）
+
+**N = CPU 核心數**（`sysconf(_SC_NPROCESSORS_ONLN)`，可由啟動參數覆蓋）。I/O 型
+workload 的 prefork 模型不需要超過核心數的 Worker。
+
+**per_worker_cap = `min(4096, RLIMIT_NOFILE − 32)`**，即 §2.4 配額制中 `assigned[i]`
+的比較基準。兩個數各管一種失败模式，缺一不可：
+
+| 失敗模式 | 由谁挡住 |
+|---|---|
+| 部署環境 rlimit 小（如 1024） | `rlimit − 32` → cap≈992，Worker 不會 `EMFILE` |
+| rlimit 大（如 524288）+ 連線风暴 | 4096 → Master 停派，listen backlog 挡新連線 |
+
+只用 `rlimit − 32` 会让配额制在大 rlimit 环境下名存实亡：accept 风暴一路灌进单个
+Worker，直到 kernel 記憶體先 OOM（52 万条 idle 連線 × ~20KB ≈ 10GB/Worker），死法比
+拒绝连线更难看。32 是固定开销余量（Master UDS + Writer UDS + SQLite read conn +
+epoll + signalfd + 预留）。
+
+**4096 的定位**：需求目标 ≥100 併發下有 40 倍余量，此阶段 cap 的角色纯粹是保险丝，
+精确值不重要、方向（宁小勿大）重要。它**不是最终答案**：
+
+- 每连线成本需实测定：idle 連線成本几乎全在 kernel TCP buffer（预期 10~30KB/条，
+  busy 随窗口成长到数百 KB）。
+- 最终值由 `chat-bench` 扫参决定：`cap = min(cap_ram, rlimit − 32, 效能拐点)`，
+  其中 `cap_ram = RAM × 0.5 ÷ N ÷ 每连线成本`，拐点来自连线数扫描（100 → 1k → 4k
+  → …）的 p99 latency 劣化点。cap 届时做成启动参数。
 
 ---
 
@@ -302,9 +359,9 @@ UDS fd 確實成為瓶頸再改；現在就上 C 的 N² mesh 屬於過度設計
 
 | # | 項目 | 位置 | 現況 |
 |---|---|---|---|
-| 1 | fd 派發失敗時如何歸還 fd | §2.4 | 兩個方向未選；影響是否需要在 Worker 端設連線上限 |
+| 1 | fd 派發失敗時如何歸還 fd | §2.4 | **已定案**：採 B（Master 配額制），計數器靠派發/關閉通知/Worker 死亡三事件同步，不查詢 Worker |
 | 2 | 廣播方案是否演進到 B | §4.3 | 先按 A 落地，等 `chat-bench` 數據 |
-| 3 | Worker 數 N 與每 Worker 連線上限 | §1 / §2.4 | 未定；建議依 CPU 核心數起測 |
+| 3 | Worker 數 N 與每 Worker 連線上限 | §1 / §2.4 | **已定案**：N = CPU 核心數（可由啟動參數覆蓋）；per_worker_cap = `min(4096, RLIMIT_NOFILE − 32)`，4096 為 bench 前安全值，最終值待 `chat-bench` 扫参复核（見 §2.5） |
 | 4 | 心跳參數最終值 | §3.3 | 30 s / 2 次為預設，需配合 `chat-bench` 的 idle 場景驗證 |
 | 5 | 死連線是否廣播「某某離線」 | §3.3 | 預設不廣播；若產品要求實時成員數則需改 |
 | 6 | Writer 退出時的 flush 策略 | §6 | 需定是「清空佇列才退出」還是「限時 flush」 |
