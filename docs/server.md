@@ -48,8 +48,12 @@ client ──TCP──> Master.accept() ──SCM_RIGHTS(fd)──> Worker_i
 迴圈、收 signal 後 graceful shutdown 皆已落地。shm 初始化已完成：`master_start()` 以
 `shm_create("/chat_shm", 1024)` 建立區域並持於 `Master.shm`，`master_stop()` 則
 `shm_detach()` + `shm_destroy()` 释放（名稱以 `MASTER_SHM_NAME` /
-`MASTER_SHM_ACCOUNT_CAP` 定義於 `master.h`）。此階段 `accept()` 到的連線會立即 `close()`
-（§2.2 的 fd 派發尚未實做）；fork 派工留待後續單位。
+`MASTER_SHM_ACCOUNT_CAP` 定義於 `master.h`）。fork 派工已完成：`master_start()` 新增
+`n_workers` 參數（`<= 0` 表自動，取 `sysconf(_SC_NPROCESSORS_ONLN)`，§2.5），每條
+Worker 一對 `socketpair`，子行程只保留自己那端並跑 `worker_run()`；`master_stop()`
+關閉全部 UDS master 端讓 Worker 因 EOF 退出，再以阻塞 `waitpid` 回收（Worker 卡死
+時應該暴露而非被超時掩蓋）。Worker UDS master 端尚未加入 epoll（廣播路由與死亡偵測
+留待派發單位）；此階段 `accept()` 到的連線會立即 `close()`（§2.2 的 fd 派發尚未實做）。
 
 ### 2.2 派發的是 fd，不是封包資料
 

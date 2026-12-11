@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -11,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define TEST_PORT 18888
@@ -44,7 +46,7 @@ static void *run_master_thread(void *arg) {
 
 static void test_start_allows_connect(void) {
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 1, &m) == 0);
     assert(try_connect(TEST_PORT) == 0);
     master_stop(&m);
 }
@@ -53,7 +55,7 @@ static void test_start_allows_connect(void) {
 
 static void test_connection_is_accepted_and_closed(void) {
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 1, &m) == 0);
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
@@ -89,7 +91,7 @@ static void test_connection_is_accepted_and_closed(void) {
 
 static void test_sigint_shuts_down_and_releases_fds(void) {
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 1, &m) == 0);
     assert(m.listen_fd >= 0 && m.signal_fd >= 0 && m.epfd >= 0);
 
     g_run_master = &m;
@@ -119,7 +121,7 @@ static void test_shm_region_lifecycle(void) {
     shm_destroy(MASTER_SHM_NAME);
 
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 1, &m) == 0);
 
     /* The region must exist and be zero-initialized: an independent
      * mapping (what a Worker would do) attaches and sees clean state. */
@@ -141,11 +143,81 @@ static void test_shm_region_lifecycle(void) {
     assert(shm_attach(MASTER_SHM_NAME, &after) != SHM_OK);
 }
 
+/* --- slice 5: master_start forks n_workers children; master_stop reaps them --- */
+
+static void test_fork_workers_and_reap_on_stop(void) {
+    shm_destroy(MASTER_SHM_NAME); /* stale state from a crashed run */
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, 2, &m) == 0);
+    assert(m.n_workers == 2);
+    assert(m.worker_pids != NULL && m.worker_udss != NULL);
+
+    pid_t pids[2];
+    for (int i = 0; i < 2; i++) {
+        pids[i] = m.worker_pids[i];
+        assert(pids[i] > 0);
+        int status = 0;
+        /* Children are alive, blocked in their epoll loops. */
+        assert(waitpid(pids[i], &status, WNOHANG) == 0);
+    }
+
+    master_stop(&m);
+
+    for (int i = 0; i < 2; i++) {
+        int status = 0;
+        assert(waitpid(pids[i], &status, WNOHANG) == -1);
+        assert(errno == ECHILD); /* reaped by master_stop */
+    }
+    assert(m.n_workers == 0);
+    assert(m.worker_pids == NULL && m.worker_udss == NULL);
+}
+
+/* --- slice 6: n_workers <= 0 means sysconf(_SC_NPROCESSORS_ONLN) --- */
+
+static void test_zero_workers_means_sysconf_count(void) {
+    shm_destroy(MASTER_SHM_NAME);
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, 0, &m) == 0);
+    long auto_n = sysconf(_SC_NPROCESSORS_ONLN);
+    assert(auto_n > 0);
+    assert(m.n_workers == (int)auto_n);
+    master_stop(&m);
+}
+
+/* --- slice 7: a killed worker does not hang master_stop --- */
+
+static void test_stop_reaps_dead_worker(void) {
+    shm_destroy(MASTER_SHM_NAME);
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, 2, &m) == 0);
+    assert(m.n_workers == 2 && m.worker_pids != NULL);
+    pid_t pids[2] = {m.worker_pids[0], m.worker_pids[1]};
+
+    assert(kill(pids[0], SIGKILL) == 0);
+    master_stop(&m); /* must reap the zombie and the EOF-exited survivor */
+
+    for (int i = 0; i < 2; i++) {
+        int status = 0;
+        assert(waitpid(pids[i], &status, WNOHANG) == -1);
+        assert(errno == ECHILD);
+    }
+}
+
 int main(void) {
+    /* Clear stale shm left by a previously crashed run (master_start
+     * refuses to start while the name exists, by design). */
+    shm_destroy(MASTER_SHM_NAME);
+
     test_start_allows_connect();
     test_connection_is_accepted_and_closed();
     test_sigint_shuts_down_and_releases_fds();
     test_shm_region_lifecycle();
+    test_fork_workers_and_reap_on_stop();
+    test_zero_workers_means_sysconf_count();
+    test_stop_reaps_dead_worker();
     printf("test_master: all passed\n");
     return 0;
 }
