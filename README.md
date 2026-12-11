@@ -1,7 +1,7 @@
 # TUI Chat Room — 高併發 Client-Server 網路服務系統
 
 基於原生 TCP Socket 與自訂二進位應用層協定的多行程聊天室系統，包含：
-- **Master-Worker 多行程伺服器**（`epoll` + POSIX Shared Memory + Unix Domain Socket IPC + SQLite WAL）
+- **Master-Worker 多行程伺服器**（`epoll` + POSIX Shared Memory + Unix Domain Socket IPC + Writer 批次落盤 + SQLite WAL）
 - **多執行緒 TUI 客戶端**（註冊、登入防暴力破解、公開/私人聊天室、私訊、歷史訊息重載）
 - **多執行緒壓力測試工具**（模擬 ≥ 100 併發連線，統計 Throughput 與 Latency）
 - **共用函式庫 `libchatnet.a`**（封裝 Socket 收發、自訂協定編解碼、CRC32、Log）
@@ -12,29 +12,34 @@
 
 ## 系統架構圖
 
-```text
-                    ┌──────────────────────────────────────────┐
-                    │              Server (Linux)              │
-                    │                                          │
-  TUI Client ──────▶│  ┌────────────────────────────────────┐  │
-  (Multi-thread)    │  │  Master Process (Accept / 廣播路由) │  │
-                    │  └───────┬────────────────────┬───────┘  │
-                    │     UDS (socketpair)     UDS (socketpair)│
-  Stress Client ───▶│          │                    │          │
-  (≥100 threads)    │  ┌───────▼──────┐     ┌───────▼──────┐   │
-                    │  │ Worker #1    │ ... │ Worker #N    │   │
-                    │  │ (epoll loop) │     │ (epoll loop) │   │
-                    │  └───────┬──────┘     └───────┬──────┘   │
-                    │          └─────────┬──────────┘          │
-                    │     ┌──────────────▼──────────────┐      │
-                    │     │  POSIX Shared Memory (IPC)  │      │
-                    │     │  線上人數 / 請求數 / 封鎖表  │      │
-                    │     └──────────────┬──────────────┘      │
-                    │     ┌──────────────▼──────────────┐      │
-                    │     │   Storage (SQLite WAL 模式)  │      │
-                    │     │   帳號 / 聊天室 / 歷史訊息   │      │
-                    │     └─────────────────────────────┘      │
-                    └──────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    TUI["TUI Client（多執行緒）"]
+    BENCH["Stress Client（≥100 執行緒）"]
+
+    subgraph SERVER["Server（Linux）"]
+        MASTER["Master 行程<br/>accept 新連線、SCM_RIGHTS 派發 fd、廣播路由"]
+        W1["Worker #1<br/>epoll loop"]
+        WN["Worker #N<br/>epoll loop"]
+        WRITER["Writer 行程<br/>寫入佇列批次落盤（write-behind）"]
+        SHM[("POSIX Shared Memory<br/>線上人數、總請求數、登入封鎖表<br/>PTHREAD_PROCESS_SHARED mutex")]
+        DB[("SQLite（WAL 模式）<br/>帳號、聊天室、歷史訊息")]
+    end
+
+    TUI -->|TCP・自訂二進位協定| MASTER
+    BENCH -->|TCP・自訂二進位協定| MASTER
+    MASTER -->|SCM_RIGHTS 輪詢派發 client fd| W1
+    MASTER -->|SCM_RIGHTS 輪詢派發 client fd| WN
+    MASTER -->|fork| WRITER
+    W1 <-->|UDS socketpair・廣播路由| MASTER
+    WN <-->|UDS socketpair・廣播路由| MASTER
+    W1 <-->|全域狀態同步| SHM
+    WN <-->|全域狀態同步| SHM
+    W1 -->|寫入佇列（UDS）| WRITER
+    WN -->|寫入佇列（UDS）| WRITER
+    W1 -->|歷史查詢・各自 connection 直讀| DB
+    WN -->|歷史查詢・各自 connection 直讀| DB
+    WRITER -->|批次 INSERT + COMMIT| DB
 ```
 
 ---
@@ -45,8 +50,8 @@
 |---|---|---|---|
 | `common/` | `build/libchatnet.a` | 已完成 | 共用函式庫：自訂協定編解碼、CRC32 校驗、TCP Socket 封裝（`send_all`/`recv_exact`/timeout）、Logger |
 | `tests/` | `build/test_protocol`, `build/test_net` | 開發中 | TDD 單元測試 |
-| `docs/` | `packet.md`, `net.md`, `log.md` | 已建立 | 協定格式、Socket 封裝與日誌模組文件 |
-| `server/` | `chat-server` | 規劃中 | Master-Worker 多行程架構、IPC 同步、業務邏輯與 SQLite 存取 |
+| `docs/` | `packet.md`, `server.md`, `net.md`, `log.md` | 已建立 | 協定格式、Server 架構、Socket 封裝與日誌模組文件 |
+| `server/` | `chat-server` | 開發中 | Master-Worker 多行程架構、IPC 同步、Writer 批次落盤、業務邏輯與 SQLite 存取（Master 骨架已完成：listen、epoll、graceful shutdown） |
 | `client/` | `chat-room` | 規劃中 | CLI 入口（狀態查詢、`-r` 註冊、`-l` 登入）與多執行緒 TUI 聊天介面 |
 | `bench/` | `chat-bench` | 規劃中 | 多執行緒壓測工具（≥ 100 連線，統計 req/s 與 avg/p50/p95/p99 延遲） |
 
@@ -62,31 +67,15 @@
 
 ---
 
-## Server 多行程與 IPC 設計
+## Server 設計
 
-1. **Preforking Master-Worker**
-   - Master 啟動時建立 `listen_fd`、初始化 Shared Memory，並為每個 Worker 建立一對 `socketpair(AF_UNIX, SOCK_STREAM)` 後 `fork()` 出多個 Worker。
-   - Master 負責 `accept()` 新連線，透過 `SCM_RIGHTS` 將 client `fd` 輪詢派發給 Worker，避免驚群效應。
-   - 每個 Worker 內部以 `epoll` 同時監聽多個 client `fd` 與連往 Master 的 UDS `fd`。
+完整設計見 [docs/server.md](docs/server.md)（行程架構、IPC、心跳與 session 管理、寫入路徑、取捨與待決事項）。
 
-2. **兩種 IPC 機制**
-   - **POSIX Shared Memory（`shm_open` + `mmap` + `PTHREAD_PROCESS_SHARED` Mutex）**：
-     - 同步全域狀態：`online_users`、`total_rooms`、`total_requests`。
-     - 防暴力破解封鎖表：記錄登入失敗次數（錯誤 5 次即跨所有 Worker 同步封鎖）。
-   - **Unix Domain Socket（`socketpair`）**：
-     - 跨 Worker 聊天訊息廣播：Worker A 收到發言 → 寫入 SQLite → 透過 UDS 通知 Master → Master 轉發給所有 Worker → 各自推播 `OP_MSG_PUSH` 給同聊天室的 Client。
-
----
-
-## 安全性與可靠性設計
-
-- **安全性**
-  - **完整性驗證（Integrity）**：每個封包強制附帶 IEEE 802.3 CRC32，驗證失敗直接丟棄。
-  - **身份驗證與防暴力破解（Authentication）**：登入握手驗證、連續失敗 5 次透過 Shared Memory 全域鎖定。
-- **可靠性**
-  - **Graceful Shutdown**：Master 攔截 `SIGINT` / `SIGTERM`，停止接收新連線、通知 Worker 關閉退出、`waitpid()` 回收子行程並 `shm_unlink()` 釋放 IPC 資源。
-  - **Keep-Alive / Heartbeat**：透過 `OP_PING` / `OP_PONG` 定期偵測斷線，超時自動清理並支援重連。
-  - **Timeout Handling**：設定 Socket 收發逾時（`SO_RCVTIMEO` / `SO_SNDTIMEO`）避免慢速或卡死連線耗盡資源。
+- **三類行程**：Master（`accept` + `SCM_RIGHTS` 派發 fd + 廣播路由）、Worker × N（各自 `epoll` 處理封包與業務邏輯）、Writer × 1（獨佔 SQLite，批次落盤）。
+- **Master 派發的是 fd，不是封包資料**：封包的 read / 解 header / 驗 CRC / 業務 / write 全部由持有該 fd 的 Worker 完成，Master 不會成為吞吐瓶頸。
+- **IPC**：POSIX Shared Memory 放全域計數器與登入封鎖表；UDS `socketpair` 承擔 fd 派發、廣播路由與寫入佇列。連線級 session 狀態留在各 Worker 行程內，不進 shm。
+- **心跳由 server 主動探測**（`OP_PING` S→C / `OP_PONG` C→S），超時即清理 session 與 `online_users`；client 側另設 idle 讀超時覆蓋「server 死掉」。
+- **寫入路徑 write-behind**：delivery 與 persistence 解耦，Writer 湊批 `INSERT + COMMIT`，本機實測 332 → 33,340 msgs/s（`synchronous=FULL`，100 則/批）。
 
 ---
 
