@@ -3,6 +3,7 @@
 
 #include "shm.h"
 
+#include <stddef.h> /* size_t */
 #include <stdint.h>
 #include <sys/types.h> /* pid_t */
 
@@ -10,6 +11,10 @@
  * §4.1): fixed name and account capacity for the block table. */
 #define MASTER_SHM_NAME        "/chat_shm"
 #define MASTER_SHM_ACCOUNT_CAP 1024U
+
+/* Accumulation cap for one Worker's UDS receive buffer: worker_msg_t is
+ * 8 bytes, so this only guards against a misbehaving peer. */
+#define MASTER_UDS_RX_CAP 64
 
 /* Handle holding all resources owned by the Master. */
 typedef struct {
@@ -20,6 +25,15 @@ typedef struct {
     int n_workers;      /* forked worker processes */
     pid_t *worker_pids; /* n_workers child pids, NULL when none */
     int *worker_udss;   /* n_workers master-end socketpair fds, NULL when none */
+
+    /* --- quota state (docs/server.md §2.4-§2.6) --- */
+    int per_worker_cap;         /* admission cap per worker (§2.5) */
+    uint32_t *assigned;         /* n_workers: current quota occupancy */
+    int rr_next;                /* round-robin pointer for tie-break (§2.6) */
+    unsigned char *worker_alive;/* n_workers: 1 while the process is presumed alive */
+    int listen_paused;          /* listen_fd removed from epoll: all workers at cap */
+    unsigned char *uds_rx;      /* n_workers * MASTER_UDS_RX_CAP bytes */
+    size_t *uds_rxlen;          /* n_workers: unread bytes per Worker UDS */
 } Master;
 
 /* Creates the listen socket (SO_REUSEADDR), the shared-memory region
@@ -30,13 +44,27 @@ typedef struct {
  *
  * Must be called before any thread is created: workers are forked here.
  * host: IPv4 dotted string (e.g. "0.0.0.0" or "127.0.0.1"); port: TCP port.
+ * per_worker_cap <= 0 selects the automatic cap (§2.5):
+ * min(4096, RLIMIT_NOFILE - 32).
  * On success returns 0 and fills *out; on failure returns a negative error
  * code, reaps any forked workers and releases all resources. */
-int master_start(const char *host, uint16_t port, int n_workers, Master *out);
+int master_start(const char *host, uint16_t port, int n_workers,
+                 int per_worker_cap, Master *out);
 
-/* Runs the epoll loop: accepts and immediately closes incoming connections
- * (fd dispatch is a later unit); exits gracefully on SIGINT/SIGTERM.
- * Returns 0 on graceful shutdown, negative on fatal error. */
+/* Picks the Worker for the next dispatched fd (docs/server.md §2.6):
+ * smallest assigned[i] among alive workers, ties broken by a forward scan
+ * from rr_next (first met wins). Pure: reads counter state only, never
+ * mutates it and never touches file descriptors.
+ * Returns the worker index, or -1 when every alive worker is at
+ * per_worker_cap (stop dispatching; the listen backlog absorbs new
+ * connections, §2.5) or no worker is alive. */
+int master_pick_worker(const Master *m);
+
+/* Runs the epoll loop: accepts incoming connections and dispatches each
+ * client fd to a Worker via SCM_RIGHTS (§2.2), tracks the quota counters
+ * via close notifications (event ②) and worker-death EOF (event ③), and
+ * exits gracefully on SIGINT/SIGTERM. Returns 0 on graceful shutdown,
+ * negative on fatal error. */
 int master_run(Master *m);
 
 /* Shuts everything down: closes each worker's UDS master end so its

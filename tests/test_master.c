@@ -10,16 +10,54 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TEST_PORT 18888
 
 /* --- helpers --- */
 
-/* Attempts a TCP connect to 127.0.0.1:port. Returns 0 on success. */
+static void nap_ms(int ms) {
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000 * 1000};
+    nanosleep(&ts, NULL);
+}
+
+/* Polls m->assigned[idx] until it equals val (up to ~2 s), then asserts.
+ * assigned[] is written by the master_run thread; polling tolerates the
+ * event-②/③ notification latency. */
+static void wait_assigned(Master *m, int idx, uint32_t val) {
+    for (int t = 0; t < 400; t++) {
+        if (m->assigned[idx] == val) return;
+        nap_ms(5);
+    }
+    assert(m->assigned[idx] == val);
+}
+
+/* Attempts a TCP connect to 127.0.0.1:port. Returns the fd, or -1. */
+static int tcp_connect(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    assert(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc != 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
+}
+
 static int try_connect(uint16_t port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -46,16 +84,16 @@ static void *run_master_thread(void *arg) {
 
 static void test_start_allows_connect(void) {
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, 1, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 1, 100, &m) == 0);
     assert(try_connect(TEST_PORT) == 0);
     master_stop(&m);
 }
 
-/* --- slice 2: accepted connections are closed by the server --- */
+/* --- slice 2: accepted connections are dispatched to workers --- */
 
 static void test_connection_is_accepted_and_closed(void) {
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, 1, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 1, 100, &m) == 0);
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
@@ -67,21 +105,18 @@ static void test_connection_is_accepted_and_closed(void) {
     assert(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
 
     /* Run master_run on a helper thread, then verify the server accepted
-     * and closed its end (read returns EOF, not a timeout). */
+     * the connection and dispatched it to its worker: the client's end
+     * must stay open (the Worker owns the fd now, not a Master close). */
     g_run_master = &m;
     pthread_t runner;
     assert(pthread_create(&runner, NULL, run_master_thread, NULL) == 0);
 
-    struct timeval tv = {1, 0}; /* fail fast if the server never accepts */
-    assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
-    char buf[1];
-    ssize_t n = read(fd, buf, sizeof(buf));
+    wait_assigned(&m, 0, 1); /* dispatched to worker 0 */
 
     kill(getpid(), SIGTERM);
     void *ret = NULL;
     assert(pthread_join(runner, &ret) == 0);
     assert((ssize_t)(intptr_t)ret == 0); /* graceful shutdown */
-    assert(n == 0); /* EOF: server accepted and closed the connection */
 
     close(fd);
     master_stop(&m);
@@ -91,7 +126,7 @@ static void test_connection_is_accepted_and_closed(void) {
 
 static void test_sigint_shuts_down_and_releases_fds(void) {
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, 1, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 1, 100, &m) == 0);
     assert(m.listen_fd >= 0 && m.signal_fd >= 0 && m.epfd >= 0);
 
     g_run_master = &m;
@@ -121,7 +156,7 @@ static void test_shm_region_lifecycle(void) {
     shm_destroy(MASTER_SHM_NAME);
 
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, 1, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 1, 100, &m) == 0);
 
     /* The region must exist and be zero-initialized: an independent
      * mapping (what a Worker would do) attaches and sees clean state. */
@@ -149,7 +184,7 @@ static void test_fork_workers_and_reap_on_stop(void) {
     shm_destroy(MASTER_SHM_NAME); /* stale state from a crashed run */
 
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, 2, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 2, 100, &m) == 0);
     assert(m.n_workers == 2);
     assert(m.worker_pids != NULL && m.worker_udss != NULL);
 
@@ -179,7 +214,7 @@ static void test_zero_workers_means_sysconf_count(void) {
     shm_destroy(MASTER_SHM_NAME);
 
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, 0, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 0, 100, &m) == 0);
     long auto_n = sysconf(_SC_NPROCESSORS_ONLN);
     assert(auto_n > 0);
     assert(m.n_workers == (int)auto_n);
@@ -192,7 +227,7 @@ static void test_stop_reaps_dead_worker(void) {
     shm_destroy(MASTER_SHM_NAME);
 
     Master m;
-    assert(master_start("127.0.0.1", TEST_PORT, 2, &m) == 0);
+    assert(master_start("127.0.0.1", TEST_PORT, 2, 100, &m) == 0);
     assert(m.n_workers == 2 && m.worker_pids != NULL);
     pid_t pids[2] = {m.worker_pids[0], m.worker_pids[1]};
 
@@ -204,6 +239,159 @@ static void test_stop_reaps_dead_worker(void) {
         assert(waitpid(pids[i], &status, WNOHANG) == -1);
         assert(errno == ECHILD);
     }
+}
+
+/* --- slice 8: master_pick_worker follows least-assigned + rr_next tie-break (§2.6) --- */
+
+static void test_pick_worker_rules(void) {
+    Master m;
+    memset(&m, 0, sizeof(m));
+    uint32_t assigned[3];
+    unsigned char alive[3] = {1, 1, 1};
+    m.n_workers = 3;
+    m.assigned = assigned;
+    m.worker_alive = alive;
+    m.per_worker_cap = 10;
+
+    /* Cold start (all zero): dispatch sequence is pure round-robin 0,1,2,0,
+     * emulating the dispatcher's assigned++ / rr_next update. */
+    m.rr_next = 0;
+    assigned[0] = assigned[1] = assigned[2] = 0;
+    int order[4];
+    for (int k = 0; k < 4; k++) {
+        int b = master_pick_worker(&m);
+        assert(b >= 0);
+        order[k] = b;
+        m.assigned[b]++;
+        m.rr_next = (b + 1) % 3;
+    }
+    assert(order[0] == 0 && order[1] == 1 && order[2] == 2 && order[3] == 0);
+
+    /* Least-assigned wins regardless of where rr_next points. */
+    assigned[0] = 0; assigned[1] = 2; assigned[2] = 1;
+    m.rr_next = 1;
+    assert(master_pick_worker(&m) == 0);
+
+    /* Tie: forward scan from rr_next, first met wins. */
+    assigned[0] = 1; assigned[1] = 1; assigned[2] = 2;
+    m.rr_next = 1; /* scan 1,2,0 -> worker 1 */
+    assert(master_pick_worker(&m) == 1);
+    m.rr_next = 0; /* scan 0,1,2 -> worker 0 */
+    assert(master_pick_worker(&m) == 0);
+    m.rr_next = 2; /* scan 2,0,1 -> counts [1,1,2]: worker 0 */
+    assert(master_pick_worker(&m) == 0);
+
+    /* Dead workers are never picked, even with a zero count. */
+    alive[1] = 0;
+    assigned[0] = 1; assigned[1] = 0; assigned[2] = 0;
+    m.rr_next = 0; /* alive: 0(count 1), 2(count 0) -> worker 2 */
+    assert(master_pick_worker(&m) == 2);
+
+    /* Every alive worker at cap -> -1 (stop dispatching, §2.5). */
+    alive[1] = 1;
+    m.per_worker_cap = 1;
+    assigned[0] = 1; assigned[1] = 1; assigned[2] = 1;
+    assert(master_pick_worker(&m) == -1);
+
+    /* No alive workers at all -> -1. */
+    alive[0] = alive[1] = alive[2] = 0;
+    assert(master_pick_worker(&m) == -1);
+}
+
+/* --- slice 9: end-to-end dispatch + per-worker cap pause/resume ---
+ *
+ * Determinism note: every decrement assertion runs with NO connection
+ * waiting in the backlog, so the quota cannot be re-incremented by a
+ * resume dispatch before the poll observes it. */
+
+static void test_dispatch_cap_and_close_notify(void) {
+    shm_destroy(MASTER_SHM_NAME);
+
+    Master m;
+    /* 1 worker, cap = 1: only one connection may ever be assigned. */
+    assert(master_start("127.0.0.1", TEST_PORT, 1, 1, &m) == 0);
+    assert(m.per_worker_cap == 1);
+
+    g_run_master = &m;
+    pthread_t runner;
+    assert(pthread_create(&runner, NULL, run_master_thread, NULL) == 0);
+
+    /* 1. c1 is dispatched: quota goes 0 -> 1. */
+    int c1 = tcp_connect(TEST_PORT);
+    assert(c1 >= 0);
+    wait_assigned(&m, 0, 1);
+
+    /* 2. c1 closes with nothing pending: event ② takes the quota to 0. */
+    close(c1);
+    wait_assigned(&m, 0, 0);
+
+    /* 3. A fresh connection dispatches again. */
+    int c2 = tcp_connect(TEST_PORT);
+    assert(c2 >= 0);
+    wait_assigned(&m, 0, 1);
+
+    /* 4. c2 holds the only slot: c3 stays in the backlog, quota frozen
+     *    at 1 (the Master stopped accepting, §2.5). */
+    int c3 = tcp_connect(TEST_PORT);
+    assert(c3 >= 0);
+    nap_ms(200);
+    assert(m.assigned[0] == 1);
+
+    /* 5. c2 closes: event ② frees the slot and the Master resumes
+     *    accepting — the backlog's c3 is then dispatched (0 -> 1). */
+    close(c2);
+    for (int t = 0; t < 400 && m.listen_paused; t++) nap_ms(5);
+    assert(!m.listen_paused);
+    wait_assigned(&m, 0, 1);
+
+    kill(getpid(), SIGTERM);
+    void *ret = NULL;
+    assert(pthread_join(runner, &ret) == 0);
+    assert((ssize_t)(intptr_t)ret == 0);
+    close(c3);
+    master_stop(&m);
+}
+
+/* --- slice 10: worker death resets its quota (event ③) --- */
+
+static void test_worker_death_resets_quota(void) {
+    shm_destroy(MASTER_SHM_NAME);
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, 2, 100, &m) == 0);
+    assert(m.n_workers == 2);
+    pid_t dead = m.worker_pids[0];
+
+    g_run_master = &m;
+    pthread_t runner;
+    assert(pthread_create(&runner, NULL, run_master_thread, NULL) == 0);
+
+    /* Cold-start RR: c1 -> worker 0, c2 -> worker 1, c3 -> worker 0. */
+    int c1 = tcp_connect(TEST_PORT);
+    int c2 = tcp_connect(TEST_PORT);
+    int c3 = tcp_connect(TEST_PORT);
+    assert(c1 >= 0 && c2 >= 0 && c3 >= 0);
+    wait_assigned(&m, 0, 2);
+    wait_assigned(&m, 1, 1);
+
+    /* SIGKILL worker 0: the Master sees EOF on its UDS and resets the
+     * counter to 0 — a fact, not an estimate (§2.4 event ③). */
+    assert(kill(dead, SIGKILL) == 0);
+    wait_assigned(&m, 0, 0);
+
+    /* Only the survivor takes new connections. */
+    int c4 = tcp_connect(TEST_PORT);
+    assert(c4 >= 0);
+    wait_assigned(&m, 1, 2);
+    nap_ms(100);
+    assert(m.assigned[0] == 0); /* dead worker never regains assignments */
+
+    kill(getpid(), SIGTERM);
+    void *ret = NULL;
+    assert(pthread_join(runner, &ret) == 0);
+    assert((ssize_t)(intptr_t)ret == 0);
+    close(c1); close(c2); close(c3); close(c4);
+    master_stop(&m);
 }
 
 int main(void) {
@@ -218,6 +406,9 @@ int main(void) {
     test_fork_workers_and_reap_on_stop();
     test_zero_workers_means_sysconf_count();
     test_stop_reaps_dead_worker();
+    test_pick_worker_rules();
+    test_dispatch_cap_and_close_notify();
+    test_worker_death_resets_quota();
     printf("test_master: all passed\n");
     return 0;
 }

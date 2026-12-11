@@ -43,17 +43,25 @@ client ──TCP──> Master.accept() ──SCM_RIGHTS(fd)──> Worker_i
 4. `fork()` 出 N 個 Worker 與 1 個 Writer；子行程關掉不屬於自己的 fd。
 5. 進入 Master 的 `epoll` 迴圈，只監看 `listen_fd`、N 個 UDS、signal fd。
 
-**實做狀態（骨架）**：`server/src/master.c` 已提供 `master_start()` / `master_run()` /
-`master_stop()`（`tests/test_master.c`）：listen socket、`signalfd(SIGINT|SIGTERM)` + epoll
-迴圈、收 signal 後 graceful shutdown 皆已落地。shm 初始化已完成：`master_start()` 以
-`shm_create("/chat_shm", 1024)` 建立區域並持於 `Master.shm`，`master_stop()` 則
+**實做狀態**：`server/src/master.c` 已提供 `master_start()` / `master_pick_worker()` /
+`master_run()` / `master_stop()`（`tests/test_master.c`）：listen socket、`signalfd(SIGINT|SIGTERM)` +
+epoll 迴圈、收 signal 後 graceful shutdown（退場前 drain signalfd：Linux 在 close 時會把未讀
+的 siginfo 還回 pending set，不讀就會污染下一個 Master 實體的 signalfd）。shm 初始化已完成：
+`master_start()` 以 `shm_create("/chat_shm", 1024)` 建立區域並持於 `Master.shm`，`master_stop()` 則
 `shm_detach()` + `shm_destroy()` 释放（名稱以 `MASTER_SHM_NAME` /
 `MASTER_SHM_ACCOUNT_CAP` 定義於 `master.h`）。fork 派工已完成：`master_start()` 新增
 `n_workers` 參數（`<= 0` 表自動，取 `sysconf(_SC_NPROCESSORS_ONLN)`，§2.5），每條
-Worker 一對 `socketpair`，子行程只保留自己那端並跑 `worker_run()`；`master_stop()`
-關閉全部 UDS master 端讓 Worker 因 EOF 退出，再以阻塞 `waitpid` 回收（Worker 卡死
-時應該暴露而非被超時掩蓋）。Worker UDS master 端尚未加入 epoll（廣播路由與死亡偵測
-留待派發單位）；此階段 `accept()` 到的連線會立即 `close()`（§2.2 的 fd 派發尚未實做）。
+Worker 一對 `socketpair`（parent 不持有 peer 端，否則 Worker 死亡時永遠不會出現 EOF），
+子行程只保留自己那端並跑 `worker_run()`；`master_stop()` 關閉全部存活 Worker 的 UDS
+master 端讓 Worker 因 EOF 退出，再以阻塞 `waitpid` 回收（Worker 卡死時應該暴露而非被超時
+掩蓋）。**fd 派發與配額已完成（§2.4-§2.6）**：`master_start()` 新增 `per_worker_cap` 參數
+（`<= 0` 表自動，取 `min(4096, RLIMIT_NOFILE − 32)`）；`master_run()` 派發時以
+`master_pick_worker()`（least-assigned + `rr_next` tie-break）選 Worker，`sendmsg(SCM_RIGHTS)`
+派 fd 後.close 自己那份；Master 維護 `assigned[]`，Worker UDS master 端全部入 epoll：
+事件②（`WORKER_MSG_CONNECTIONS_CLOSED`）扣配額、事件③（EOF/硬錯誤）重置配額並標記
+死亡（pid 留給 `master_stop` 統一回收，Worker 重生留待後續單位）；全員額滿時將
+`listen_fd` 移出 epoll（靠 backlog 擋新連線），計額回落後重新加回。廣播路由仍留待
+後續單位；client 位元組由 Worker 讀取後目前一律丟棄。
 
 ### 2.2 派發的是 fd，不是封包資料
 
@@ -184,7 +192,7 @@ client fd，加入同一個 epoll 監看；client fd 讀到 EOF（或硬錯誤�
 `server/include/ipc.h` 的 `worker_msg_t`）；UDS 對端關閉（Master 關機或死亡）即乾淨
 退出。通知失敗時 Worker 直接結束，由 Master 的事件③重置配額自愈。收到的 client
 位元組目前一律丟棄；封包解析、業務邏輯、心跳 deadline 與 client fd 表留待後續單位。
-Master 端的派發與配額計數（§2.6）尚未實做。
+Master 端的派發與配額計數（§2.4-§2.6）已落地，見 §2 實做狀態。
 
 ### 3.1 epoll 迴圈
 
