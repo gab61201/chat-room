@@ -1,13 +1,17 @@
 #ifndef CHAT_WORKER_H
 #define CHAT_WORKER_H
 
-/* Worker process skeleton (docs/server.md §1, §3.1).
+/* Worker process (docs/server.md §1, §3.1).
  *
- * Owns one end of a socketpair with the Master and an epoll set watching
- * it. The skeleton loop discards inbound bytes; EOF from the peer (Master
- * closing its end at shutdown, or the peer process dying) ends the loop
- * with a graceful exit. Packet parsing, business logic and heartbeats are
- * later units.
+ * Owns one end of a socketpair with the Master and an epoll set. The UDS
+ * carries Master->Worker SCM_RIGHTS client-fd dispatches; received client
+ * fds join the same epoll set. When a client connection hits EOF (or a
+ * hard error), the Worker closes it and reports the close count to the
+ * Master over the UDS (docs/server.md §2.4 event ②; message format in
+ * ipc.h). EOF on the UDS itself (Master shutdown or death) ends the loop.
+ *
+ * Received client bytes are discarded for now: packet parsing, business
+ * logic and heartbeats are later units.
  */
 
 typedef struct {
