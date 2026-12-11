@@ -14,7 +14,7 @@ COMMON_OBJS := $(patsubst common/src/%.c,$(BUILD_DIR)/common_%.o,$(COMMON_SRCS))
 SERVER_SRCS := server/src/shm.c server/src/master.c server/src/worker.c server/src/session.c
 SERVER_OBJS := $(patsubst server/src/%.c,$(BUILD_DIR)/server_%.o,$(SERVER_SRCS))
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch
 
 .PHONY: all test clean
 
@@ -57,6 +57,11 @@ $(BUILD_DIR)/server_db.o: server/src/db.c $(THIRD_PARTY_DIR)/sqlite3.h | $(BUILD
 $(BUILD_DIR)/test_db: tests/test_db.c $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LDFLAGS) -lcrypt -lm -ldl -o $@
 
+# Business dispatch: needs db + shm + session objects (shm needs -pthread)
+# plus libchatnet.a for net_send_packet/net_recv_packet.
+$(BUILD_DIR)/test_dispatch: tests/test_dispatch.c $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) $(LDFLAGS) -lcrypt -lm -ldl -pthread -o $@
+
 test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_protocol
 	./$(BUILD_DIR)/test_net
@@ -66,6 +71,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_worker
 	./$(BUILD_DIR)/test_session
 	./$(BUILD_DIR)/test_db
+	./$(BUILD_DIR)/test_dispatch
 
 clean:
 	rm -rf $(BUILD_DIR)

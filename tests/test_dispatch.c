@@ -1,0 +1,402 @@
+#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
+#include "dispatch.h"
+
+#include "net.h"
+#include "db.h"
+#include "shm.h"
+#include "session.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define SHM_NAME     "/chat_dispatch_test"
+#define TEST_DB_PATH "./build/test_dispatch.tmp.db"
+
+/* --- big-endian helpers for payload inspection --- */
+
+static uint16_t rd_u16(const uint8_t *p) {
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static uint32_t rd_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Build "len (u16 BE) + bytes" string field. Returns bytes written. */
+static uint32_t put_str(uint8_t *buf, const char *s) {
+    size_t len = strlen(s);
+    buf[0] = (uint8_t)(len >> 8);
+    buf[1] = (uint8_t)(len & 0xFF);
+    memcpy(buf + 2, s, len);
+    return (uint32_t)len + 2;
+}
+
+/* --- fixture --- */
+
+typedef struct {
+    int cli;                /* client end of the socketpair (test reads) */
+    int srv;                /* server end: dispatch writes responses here */
+    Db *db;
+    shm_global_t *shm;
+    session_table_t sessions;
+    int session_index;      /* the fixture connection's session slot */
+} Fixture;
+
+static void fixture_setup(Fixture *f) {
+    unlink(TEST_DB_PATH);
+    unlink(TEST_DB_PATH "-wal");
+    unlink(TEST_DB_PATH "-shm");
+    shm_destroy(SHM_NAME);
+
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    f->cli = sv[0];
+    f->srv = sv[1];
+
+    assert(shm_create(SHM_NAME, 64, &f->shm) == SHM_OK);
+    assert(db_open(TEST_DB_PATH, &f->db) == DB_OK);
+    assert(db_init_schema(f->db) == DB_OK);
+    assert(session_table_init(&f->sessions, 4, 4) == SESS_OK);
+    int idx = session_add(&f->sessions, sv[0], 0);
+    assert(idx >= 0);
+    f->session_index = (uint32_t)idx;
+}
+
+static void fixture_teardown(Fixture *f) {
+    close(f->cli);
+    close(f->srv);
+    session_table_destroy(&f->sessions);
+    db_close(f->db);
+    shm_detach(f->shm);
+    shm_destroy(SHM_NAME);
+    unlink(TEST_DB_PATH);
+    unlink(TEST_DB_PATH "-wal");
+    unlink(TEST_DB_PATH "-shm");
+}
+
+static DispatchCtx ctx_of(Fixture *f) {
+    DispatchCtx ctx;
+    ctx.client_fd = f->srv;
+    ctx.db = f->db;
+    ctx.shm = f->shm;
+    ctx.sessions = &f->sessions;
+    return ctx;
+}
+
+/* Send one request packet, feed it to dispatch as the Worker would
+ * (net_recv_packet on the server end + dispatch_packet), and return
+ * the dispatch result. */
+static int send_req(Fixture *f, uint16_t opcode, uint16_t seq,
+                    const uint8_t *payload, uint32_t len) {
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_MAX_PAYLOAD];
+    int n = proto_encode(buf, sizeof(buf), opcode, seq, payload, len);
+    assert(n > 0);
+    assert(net_send_all(f->cli, buf, (size_t)n) == 0);
+
+    PacketHeader hdr;
+    static uint8_t pl[PROTO_MAX_PAYLOAD];
+    int got = net_recv_packet(f->srv, &hdr, pl, sizeof(pl));
+    if (got < 0) {
+        return DISP_ERR;
+    }
+    DispatchCtx ctx = ctx_of(f);
+    return dispatch_packet(&ctx, f->session_index, &hdr, pl, (uint32_t)got);
+}
+
+/* Receive and decode one response packet. */
+static void recv_resp(Fixture *f, PacketHeader *hdr, uint8_t *payload,
+                      size_t cap) {
+    int n = net_recv_packet(f->cli, hdr, payload, cap);
+    assert(n >= 0);
+}
+
+/* --- dispatch: register --- */
+
+static void test_register_ok_and_duplicate(Fixture *f) {
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, "alice");
+    n += put_str(payload + n, "secret1");
+    n += put_str(payload + n, "Alice");
+    send_req(f, OP_REGISTER_REQ, 1, payload, n);
+
+    PacketHeader hdr;
+    uint8_t resp[256];
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_REGISTER_RESP);
+    assert(hdr.seq == 1);
+    assert(rd_u16(resp) == 0);        /* OK */
+    assert(rd_u32(resp + 2) == 1);    /* user_id */
+
+    /* duplicate */
+    send_req(f, OP_REGISTER_REQ, 2, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_REGISTER_RESP);
+    assert(rd_u16(resp) == 2);        /* ACCOUNT_EXISTS */
+
+    /* connection preserved: another valid register still works */
+    n = 0;
+    n += put_str(payload + n, "bob");
+    n += put_str(payload + n, "secret2");
+    n += put_str(payload + n, "Bob");
+    send_req(f, OP_REGISTER_REQ, 3, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 0);
+    assert(rd_u32(resp + 2) == 2);
+}
+
+static void test_register_truncated_payload(Fixture *f) {
+    /* header says 4 payload bytes, but the account string claims 20 */
+    uint8_t payload[4] = {0x00, 0x14, 'a', 'b'};
+
+    int rc = send_req(f, OP_REGISTER_REQ, 7, payload, 4);
+    assert(rc == DISP_CLOSE);
+
+    PacketHeader hdr;
+    uint8_t resp[256];
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP);
+    assert(rd_u16(resp) == 1); /* PROTO_ERR */
+    assert(hdr.seq == 7);
+}
+
+static void test_register_invalid_content(Fixture *f) {
+    uint8_t payload[512];
+    PacketHeader hdr;
+    uint8_t resp[256];
+
+    /* empty account */
+    uint32_t n = 0;
+    n += put_str(payload + n, "");
+    n += put_str(payload + n, "secret");
+    n += put_str(payload + n, "X");
+    send_req(f, OP_REGISTER_REQ, 1, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_REGISTER_RESP);
+    assert(rd_u16(resp) == 9); /* INVALID_INPUT */
+
+    /* over-long account (65 bytes) */
+    char big[66];
+    memset(big, 'a', 65);
+    big[65] = '\0';
+    n = 0;
+    n += put_str(payload + n, big);
+    n += put_str(payload + n, "secret");
+    n += put_str(payload + n, "X");
+    send_req(f, OP_REGISTER_REQ, 2, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 9); /* INVALID_INPUT */
+
+    /* connection preserved */
+    n = 0;
+    n += put_str(payload + n, "ok");
+    n += put_str(payload + n, "secret");
+    n += put_str(payload + n, "Ok");
+    send_req(f, OP_REGISTER_REQ, 3, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 0);
+}
+
+/* --- dispatch: login --- */
+
+static void login_with(Fixture *f, const char *account, const char *password,
+                       uint16_t seq, PacketHeader *hdr, uint8_t *resp,
+                       size_t cap) {
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, account);
+    n += put_str(payload + n, password);
+    send_req(f, OP_LOGIN_REQ, seq, payload, n);
+    recv_resp(f, hdr, resp, cap);
+}
+
+static void test_login_ok(Fixture *f) {
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, "carol");
+    n += put_str(payload + n, "pw-123");
+    n += put_str(payload + n, "Carol");
+    send_req(f, OP_REGISTER_REQ, 1, payload, n);
+    PacketHeader hdr;
+    uint8_t resp[256];
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 0);
+
+    login_with(f, "carol", "pw-123", 2, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_LOGIN_RESP);
+    assert(hdr.seq == 2);
+    assert(rd_u16(resp) == 0);              /* OK */
+    assert(rd_u32(resp + 2) == 1);          /* user_id */
+    uint16_t ulen = rd_u16(resp + 6);
+    assert(ulen == 5 && memcmp(resp + 8, "Carol", 5) == 0);
+
+    /* session identity updated */
+    assert(session_get(&f->sessions, f->session_index)->user_id == 1);
+    /* failure counter cleared */
+    assert(f->shm->accounts[1].fail_count == 0);
+}
+
+static void test_login_wrong_password_records_fail(Fixture *f) {
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, "dave");
+    n += put_str(payload + n, "pw-123");
+    n += put_str(payload + n, "Dave");
+    send_req(f, OP_REGISTER_REQ, 1, payload, n);
+    PacketHeader hdr;
+    uint8_t resp[256];
+    recv_resp(f, &hdr, resp, sizeof(resp));
+
+    login_with(f, "dave", "wrong", 2, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_LOGIN_RESP);
+    assert(rd_u16(resp) == 1); /* INVALID_CREDENTIALS */
+    assert(f->shm->accounts[1].fail_count == 1);
+
+    /* second wrong attempt accumulates */
+    login_with(f, "dave", "wrong2", 3, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 1);
+    assert(f->shm->accounts[1].fail_count == 2);
+}
+
+static void test_login_blocked_after_five(Fixture *f) {
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, "erin");
+    n += put_str(payload + n, "pw-123");
+    n += put_str(payload + n, "Erin");
+    send_req(f, OP_REGISTER_REQ, 1, payload, n);
+    PacketHeader hdr;
+    uint8_t resp[256];
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 0);
+
+    for (int i = 0; i < 5; i++) {
+        login_with(f, "erin", "wrong", (uint16_t)(2 + i), &hdr, resp,
+                   sizeof(resp));
+        assert(rd_u16(resp) == 1); /* still INVALID_CREDENTIALS */
+    }
+    assert(f->shm->accounts[1].fail_count == 5);
+
+    /* now blocked: even the correct password is refused */
+    login_with(f, "erin", "pw-123", 99, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 3); /* ACCOUNT_BLOCKED */
+    /* session not logged in */
+    assert(session_get(&f->sessions, f->session_index)->user_id == 0);
+}
+
+static void test_login_unknown_account(Fixture *f) {
+    PacketHeader hdr;
+    uint8_t resp[256];
+    login_with(f, "ghost", "whatever", 1, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_LOGIN_RESP);
+    assert(rd_u16(resp) == 1); /* INVALID_CREDENTIALS, same as wrong password */
+    /* nothing crashed; the one packet we sent was counted */
+    assert(f->shm->total_requests == 1);
+}
+
+/* --- dispatch: routing / authorization --- */
+
+static void test_unauthorized_and_unimplemented(Fixture *f) {
+    PacketHeader hdr;
+    uint8_t resp[256];
+
+    /* not logged in: room op -> UNAUTHORIZED (2), seq echoed */
+    send_req(f, OP_ROOM_LIST_REQ, 5, NULL, 0);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP);
+    assert(hdr.seq == 5);
+    assert(rd_u16(resp) == 2);
+
+    /* log in, then an unimplemented-but-authorized op */
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, "frank");
+    n += put_str(payload + n, "pw");
+    n += put_str(payload + n, "Frank");
+    send_req(f, OP_REGISTER_REQ, 6, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    login_with(f, "frank", "pw", 7, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 0);
+
+    send_req(f, OP_MSG_SEND, 8, NULL, 0);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP);
+    assert(hdr.seq == 8);
+    assert(rd_u16(resp) == 5); /* INTERNAL_ERROR: not implemented yet */
+
+    /* connection still alive both times: fixture teardown proves it */
+}
+
+static void test_total_requests_counts(Fixture *f) {
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, "g");
+    n += put_str(payload + n, "p");
+    n += put_str(payload + n, "G");
+    PacketHeader hdr;
+    uint8_t resp[256];
+
+    send_req(f, OP_REGISTER_REQ, 1, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(f->shm->total_requests == 1);
+
+    send_req(f, OP_ROOM_LIST_REQ, 2, NULL, 0);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(f->shm->total_requests == 2);
+
+    send_req(f, OP_PONG, 3, NULL, 0);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(f->shm->total_requests == 3);
+}
+
+/* --- main --- */
+
+int main(void) {
+    Fixture f;
+
+    fixture_setup(&f);
+    test_register_ok_and_duplicate(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_register_truncated_payload(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_register_invalid_content(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_login_ok(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_login_wrong_password_records_fail(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_login_blocked_after_five(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_login_unknown_account(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_unauthorized_and_unimplemented(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_total_requests_counts(&f);
+    fixture_teardown(&f);
+
+    printf("test_dispatch: all tests passed\n");
+    return 0;
+}

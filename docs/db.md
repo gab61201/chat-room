@@ -102,6 +102,12 @@ int db_verify_user(Db *db, const char *account, const char *password,
  * out_cap 不足回 DB_ERR_ARG。user_id 不存在回 DB_ERR_NOT_FOUND。
  * 供 OP_LOGIN_RESP 帶 username（packet.md §4.3）。 */
 int db_get_username(Db *db, uint32_t user_id, char *out, size_t out_cap);
+
+/* 以 account 查 user_id，不碰密碼（docs/dispatch.md §3.4 方案 A）。
+ * 登入路徑需要它：shm 封鎖表以 user_id 為 key，但登入當下只有 account，
+ * 且失敗計數只能記在「存在」的帳號上。成功回 DB_OK + id；無此人回
+ * DB_ERR_NOT_FOUND；參數錯回 DB_ERR_ARG。 */
+int db_lookup_user_id(Db *db, const char *account, uint32_t *out_user_id);
 ```
 
 ## 5. 不在本單位的範圍（明確排除）
@@ -138,3 +144,5 @@ int db_get_username(Db *db, uint32_t user_id, char *out, size_t out_cap);
 3. 驗證比對採定時長逐位元 OR 比較，不依賴 `strcmp` 提前退出行為。
 4. 錯誤碼編號 -400 系列（DB_ERR_ARG / IO / EXISTS / NOT_FOUND），與
    shm（-200）、session（-300）不重疊。
+5. 後補 `db_lookup_user_id()`（dispatch 單位連動，見 §4 註解與
+   docs/dispatch.md §3.4）。

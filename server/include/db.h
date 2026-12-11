@@ -67,4 +67,11 @@ int db_verify_user(Db *db, const char *account, const char *password,
  * OP_LOGIN_RESP (packet.md §4.3). */
 int db_get_username(Db *db, uint32_t user_id, char *out, size_t out_cap);
 
+/* Look up a user id by account WITHOUT touching the password. Needed
+ * by the login dispatch (docs/dispatch.md §3.4 option A): the shm
+ * block table is keyed by user_id, but at login time only the account
+ * is known, and failures must only be recorded for accounts that
+ * exist. Unknown account returns DB_ERR_NOT_FOUND. */
+int db_lookup_user_id(Db *db, const char *account, uint32_t *out_user_id);
+
 #endif /* CHAT_DB_H */

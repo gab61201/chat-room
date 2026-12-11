@@ -1,0 +1,262 @@
+#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
+#include "dispatch.h"
+
+#include "net.h"
+
+#include <string.h>
+#include <time.h>
+
+/* Business error codes (packet.md §4.8 status values). */
+#define STATUS_OK                   0U
+#define STATUS_INVALID_CREDENTIALS  1U
+#define STATUS_ACCOUNT_EXISTS       2U
+#define STATUS_ACCOUNT_BLOCKED      3U
+#define STATUS_INVALID_INPUT        9U
+#define STATUS_INTERNAL_ERROR       10U
+
+/* Protocol error codes (packet.md §4.8 error_code values). */
+#define PERR_PROTO_ERR    1U
+#define PERR_UNAUTHORIZED 2U
+#define PERR_INTERNAL     5U
+
+/* --- small helpers --- */
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+}
+
+/* Decode one length-prefixed string field (packet.md §4.1).
+ * *cur advances past the field. Returns field length, or
+ * -1 when the bytes are not there / the field would overrun. */
+static int decode_str(const uint8_t *payload, uint32_t payload_len,
+                      uint32_t *cur, const uint8_t **out, uint32_t *out_len) {
+    if (*cur + 2 > payload_len) {
+        return -1;
+    }
+    uint32_t len = ((uint32_t)payload[*cur] << 8) | payload[*cur + 1];
+    *cur += 2;
+    if (*cur + len > payload_len) {
+        return -1;
+    }
+    *out = payload + *cur;
+    *out_len = len;
+    *cur += len;
+    return (int)len;
+}
+
+/* Send a response; returns DispResult (DISP_OK or DISP_ERR on write
+ * failure). */
+static int send_response(DispatchCtx *ctx, uint16_t opcode, uint16_t seq,
+                         const void *payload, uint32_t len) {
+    if (net_send_packet(ctx->client_fd, opcode, seq, payload, len) < 0) {
+        return DISP_ERR;
+    }
+    return DISP_OK;
+}
+
+static int send_error(DispatchCtx *ctx, uint16_t seq, uint16_t code,
+                      const char *message) {
+    uint8_t payload[2 + 256];
+    size_t mlen = strlen(message);
+    if (mlen > 256) {
+        mlen = 256;
+    }
+    payload[0] = (uint8_t)(code >> 8);
+    payload[1] = (uint8_t)(code & 0xFF);
+    payload[2] = (uint8_t)(mlen >> 8);
+    payload[3] = (uint8_t)(mlen & 0xFF);
+    memcpy(payload + 4, message, mlen);
+    return send_response(ctx, OP_ERROR_RESP, seq, payload,
+                         (uint32_t)(4 + mlen));
+}
+
+/* --- register --- */
+
+static int handle_register(DispatchCtx *ctx, const PacketHeader *hdr,
+                           const uint8_t *payload, uint32_t payload_len) {
+    uint32_t cur = 0;
+    const uint8_t *account;
+    const uint8_t *password;
+    const uint8_t *username;
+    uint32_t account_len, password_len, username_len;
+
+    if (decode_str(payload, payload_len, &cur, &account, &account_len) < 0 ||
+        decode_str(payload, payload_len, &cur, &password, &password_len) < 0 ||
+        decode_str(payload, payload_len, &cur, &username, &username_len) < 0) {
+        /* framing error: tell the client, then hang up (packet.md §4.7) */
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed register payload");
+        return DISP_CLOSE;
+    }
+
+    /* NUL-terminate copies for the db layer (limits: packet.md §4.3) */
+    char acc[DB_ACCOUNT_MAX + 1];
+    char pwd[DB_PASSWORD_MAX + 1];
+    char usr[DB_USERNAME_MAX + 1];
+    if (account_len == 0 || account_len > DB_ACCOUNT_MAX ||
+        password_len == 0 || password_len > DB_PASSWORD_MAX ||
+        username_len == 0 || username_len > DB_USERNAME_MAX) {
+        /* business failure: status field, connection stays */
+        uint8_t st[2] = {(uint8_t)(STATUS_INVALID_INPUT >> 8),
+                         (uint8_t)(STATUS_INVALID_INPUT & 0xFF)};
+        return send_response(ctx, OP_REGISTER_RESP, hdr->seq, st, 2);
+    }
+    memcpy(acc, account, account_len);
+    acc[account_len] = '\0';
+    memcpy(pwd, password, password_len);
+    pwd[password_len] = '\0';
+    memcpy(usr, username, username_len);
+    usr[username_len] = '\0';
+
+    uint32_t user_id = 0;
+    int rc = db_register_user(ctx->db, acc, pwd, usr, &user_id);
+    uint16_t status;
+    if (rc == DB_OK) {
+        status = STATUS_OK;
+    } else if (rc == DB_ERR_EXISTS) {
+        status = STATUS_ACCOUNT_EXISTS;
+    } else {
+        status = STATUS_INTERNAL_ERROR;
+    }
+
+    uint8_t resp[8];
+    resp[0] = (uint8_t)(status >> 8);
+    resp[1] = (uint8_t)(status & 0xFF);
+    if (status == STATUS_OK) {
+        resp[2] = (uint8_t)(user_id >> 24);
+        resp[3] = (uint8_t)(user_id >> 16);
+        resp[4] = (uint8_t)(user_id >> 8);
+        resp[5] = (uint8_t)(user_id & 0xFF);
+        return send_response(ctx, OP_REGISTER_RESP, hdr->seq, resp, 6);
+    }
+    return send_response(ctx, OP_REGISTER_RESP, hdr->seq, resp, 2);
+}
+
+/* --- login --- */
+
+static int send_login_status(DispatchCtx *ctx, uint16_t seq, uint16_t status) {
+    uint8_t st[2] = {(uint8_t)(status >> 8), (uint8_t)(status & 0xFF)};
+    return send_response(ctx, OP_LOGIN_RESP, seq, st, 2);
+}
+
+static int handle_login(DispatchCtx *ctx, uint32_t session_index,
+                        const PacketHeader *hdr,
+                        const uint8_t *payload, uint32_t payload_len) {
+    uint32_t cur = 0;
+    const uint8_t *account;
+    const uint8_t *password;
+    uint32_t account_len, password_len;
+
+    if (decode_str(payload, payload_len, &cur, &account, &account_len) < 0 ||
+        decode_str(payload, payload_len, &cur, &password, &password_len) < 0) {
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed login payload");
+        return DISP_CLOSE;
+    }
+
+    char acc[DB_ACCOUNT_MAX + 1];
+    char pwd[DB_PASSWORD_MAX + 1];
+    if (account_len == 0 || account_len > DB_ACCOUNT_MAX ||
+        password_len == 0 || password_len > DB_PASSWORD_MAX) {
+        return send_login_status(ctx, hdr->seq, STATUS_INVALID_INPUT);
+    }
+    memcpy(acc, account, account_len);
+    acc[account_len] = '\0';
+    memcpy(pwd, password, password_len);
+    pwd[password_len] = '\0';
+
+    /* Step 1: resolve the account (docs/dispatch.md §3.4 option A).
+     * Unknown account == wrong password to the outside world, and no
+     * failure is recorded: the block table cannot key on an unknown id. */
+    uint32_t user_id = 0;
+    int rc = db_lookup_user_id(ctx->db, acc, &user_id);
+    if (rc == DB_ERR_NOT_FOUND) {
+        return send_login_status(ctx, hdr->seq, STATUS_INVALID_CREDENTIALS);
+    }
+    if (rc != DB_OK) {
+        return send_login_status(ctx, hdr->seq, STATUS_INTERNAL_ERROR);
+    }
+
+    /* Step 2: block check before password verification. */
+    int blocked = shm_is_blocked(ctx->shm, user_id);
+    if (blocked < 0) {
+        return send_login_status(ctx, hdr->seq, STATUS_INTERNAL_ERROR);
+    }
+    if (blocked == 1) {
+        return send_login_status(ctx, hdr->seq, STATUS_ACCOUNT_BLOCKED);
+    }
+
+    /* Step 3: verify the password. */
+    rc = db_verify_user(ctx->db, acc, pwd, &user_id);
+    if (rc == DB_OK) {
+        shm_clear_login_fail(ctx->shm, user_id);
+        session_t *s = session_get(ctx->sessions, session_index);
+        session_set_user(s, user_id);
+
+        char username[DB_USERNAME_MAX + 1];
+        if (db_get_username(ctx->db, user_id, username,
+                            sizeof(username)) != DB_OK) {
+            return send_login_status(ctx, hdr->seq, STATUS_INTERNAL_ERROR);
+        }
+        size_t ulen = strlen(username);
+
+        uint8_t resp[4 + 2 + 64 + 1];
+        uint32_t n = 0;
+        resp[n++] = (uint8_t)(STATUS_OK >> 8);
+        resp[n++] = (uint8_t)(STATUS_OK & 0xFF);
+        resp[n++] = (uint8_t)(user_id >> 24);
+        resp[n++] = (uint8_t)(user_id >> 16);
+        resp[n++] = (uint8_t)(user_id >> 8);
+        resp[n++] = (uint8_t)(user_id & 0xFF);
+        resp[n++] = (uint8_t)(ulen >> 8);
+        resp[n++] = (uint8_t)(ulen & 0xFF);
+        memcpy(resp + n, username, ulen);
+        n += (uint32_t)ulen;
+        return send_response(ctx, OP_LOGIN_RESP, hdr->seq, resp, n);
+    }
+
+    if (rc == DB_ERR_NOT_FOUND) {
+        /* The account exists (step 1) but the password did not match:
+         * record the failure for the block table. */
+        shm_record_login_fail(ctx->shm, user_id);
+        return send_login_status(ctx, hdr->seq, STATUS_INVALID_CREDENTIALS);
+    }
+    return send_login_status(ctx, hdr->seq, STATUS_INTERNAL_ERROR);
+}
+
+/* --- entry point --- */
+
+int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
+                    const PacketHeader *hdr,
+                    const uint8_t *payload, uint32_t payload_len) {
+    if (ctx == NULL || ctx->db == NULL || ctx->shm == NULL ||
+        ctx->sessions == NULL || hdr == NULL) {
+        return DISP_ERR;
+    }
+    if (payload == NULL && payload_len > 0) {
+        return DISP_ERR;
+    }
+
+    /* Preamble: liveness proof + request counter (docs/dispatch.md §3.1). */
+    session_touch(session_get(ctx->sessions, session_index), now_ms());
+    shm_inc_requests(ctx->shm);
+
+    switch (hdr->opcode) {
+    case OP_REGISTER_REQ:
+        return handle_register(ctx, hdr, payload, payload_len);
+    case OP_LOGIN_REQ:
+        return handle_login(ctx, session_index, hdr, payload, payload_len);
+    default:
+        break;
+    }
+
+    /* Not implemented in this unit: authorize, then refuse politely. */
+    session_t *s = session_get(ctx->sessions, session_index);
+    if (s == NULL || s->user_id == 0) {
+        return send_error(ctx, hdr->seq, PERR_UNAUTHORIZED,
+                          "login required");
+    }
+    return send_error(ctx, hdr->seq, PERR_INTERNAL, "not implemented");
+}

@@ -189,6 +189,33 @@ int db_register_user(Db *db, const char *account, const char *password,
 
 /* --- verify --- */
 
+int db_lookup_user_id(Db *db, const char *account, uint32_t *out_user_id) {
+    if (db == NULL || db->h == NULL || out_user_id == NULL) {
+        return DB_ERR_ARG;
+    }
+    if (!valid_str(account, DB_ACCOUNT_MAX)) {
+        return DB_ERR_ARG;
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db->h,
+        "SELECT id FROM accounts WHERE account = ?1;",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return DB_ERR_IO;
+    }
+    sqlite3_bind_text(stmt, 1, account, -1, SQLITE_TRANSIENT);
+
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return DB_ERR_NOT_FOUND;
+    }
+    *out_user_id = (uint32_t)sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    return DB_OK;
+}
+
 int db_verify_user(Db *db, const char *account, const char *password,
                    uint32_t *out_user_id) {
     if (db == NULL || db->h == NULL || out_user_id == NULL) {

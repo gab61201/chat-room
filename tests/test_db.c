@@ -203,6 +203,29 @@ static void test_get_username(void) {
     with_db(t_get_username);
 }
 
+/* --- lookup user id (docs/dispatch.md §3.4 option A) --- */
+
+static int t_lookup_user_id(Db *db) {
+    uint32_t reg = 0, got = 0;
+    assert(db_register_user(db, "hank", "pw", "Hank", &reg) == DB_OK);
+
+    assert(db_lookup_user_id(db, "hank", &got) == DB_OK);
+    assert(got == reg);
+
+    assert(db_lookup_user_id(db, "nobody", &got) == DB_ERR_NOT_FOUND);
+
+    /* bad args */
+    assert(db_lookup_user_id(NULL, "hank", &got) == DB_ERR_ARG);
+    assert(db_lookup_user_id(db, NULL, &got) == DB_ERR_ARG);
+    assert(db_lookup_user_id(db, "", &got) == DB_ERR_ARG);
+    assert(db_lookup_user_id(db, "hank", NULL) == DB_ERR_ARG);
+    return 0;
+}
+
+static void test_lookup_user_id(void) {
+    with_db(t_lookup_user_id);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -211,6 +234,7 @@ int main(void) {
     test_verify();
     test_password_not_plaintext();
     test_get_username();
+    test_lookup_user_id();
 
     printf("test_db: all tests passed\n");
     return 0;

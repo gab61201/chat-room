@@ -1,0 +1,168 @@
+# Worker 業務 Dispatch 設計（server/include/dispatch.h）
+
+對應設計：[packet.md](packet.md) §4.3（註冊/登入 wire format）、§4.7-§4.8（錯誤）、
+[server.md](server.md) §3（Worker 職責）、§6（授權檢查、防暴力破解）。
+
+## 1. 定位與範圍
+
+Worker 收到完整封包後（`net_recv_packet()` 已負責收帧、驗 Magic、驗 CRC），
+本模組依 OpCode 分派到業務處理，並負責回封包。本單位只實做：
+
+- `OP_REGISTER_REQ` → 註冊
+- `OP_LOGIN_REQ` → 登入（含 shm 封鎖表連動）
+- 其餘 OpCode → 错误回應（見 §3.3），不關連線（協定層錯誤除外）
+
+**依賴（皆已就緒）**：`db.h`（accounts）、`shm.h`（封鎖表、total_requests）、
+`session.h`（session 狀態）、`net.h`（回封包）、`protocol.h`（OpCode）。
+
+**明確排除（後續單位）**：
+- 心跳（OP_PING 發送、OP_PONG 處理、超時回收）
+- 聊天室 / 訊息 / 歷史業務
+- logout、server_info
+- `online_users` 增減：登入成功(+1)與斷線清理(-1)分屬不同單位，為避免中間態
+  不一致，**兩個邊都留給後續「session 生命週期／清理」單位一次接上**。
+  本單位不碰 `online_users`。
+
+## 2. 介面規格
+
+```c
+typedef struct {
+    int             client_fd; /* 回應由net_send_packet 寫到這裡 */
+    Db             *db;        /* accounts 存取 */
+    shm_global_t   *shm;       /* total_requests、封鎖表 */
+    session_table_t *sessions; /* 連線 session 狀態 */
+} DispatchCtx;
+
+typedef enum {
+    DISP_OK    = 0,   /* 處理完成，連線保留 */
+    DISP_CLOSE = 1,   /* 協定層錯誤：已回 OP_ERROR_RESP(PROTO_ERR)，呼叫端應close */
+    DISP_ERR   = -500 /* 回應寫入失敗（client 已走）：呼叫端 close 並回报 Master */
+} DispResult;
+
+/* 處理一個已驗幀的封包：更新 session 存活時間、shm total_requests += 1、
+ * 依 §3 分派、必要時回封包。session_index 是該連線在 sessions 表的槽位
+ * （呼叫端由 epoll data 取得）。回 DispResult。 */
+int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
+                    const PacketHeader *hdr,
+                    const uint8_t *payload, uint32_t payload_len);
+```
+
+Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，packet.md
+§4.1）為本模組私有函式，不進標頭檔。
+
+## 3. 分派規則
+
+### 3.1 通用前導（所有封包）
+
+1. `session_touch(session, now)`：任何封包都是存活證明（server.md §3.3）。
+   時間源：`clock_gettime(CLOCK_MONOTONIC)`（此模組是業務层，允许直接取時）。
+2. `shm_inc_requests(shm)`：total_requests +1。
+
+### 3.2 OP_REGISTER_REQ（未登入可呼叫）
+
+1. 解 payload：`account` / `password` / `username` 三個 string。
+   - 解碼失敗（欄位截斷、長度不符）→ 回 `OP_ERROR_RESP(PROTO_ERR, seq)`，
+     回 `DISP_CLOSE`（封包格式错误，packet.md §4.7）。
+   - 欄位合法但内容不合（空字串、超長 64/128/64 B）→ 回
+     `OP_REGISTER_RESP(status=INVALID_INPUT)`，連線保留。業務失敗走 status。
+2. `db_register_user()`：
+   - `DB_OK` → `OP_REGISTER_RESP(status=OK, user_id)`
+   - `DB_ERR_EXISTS` → `status=ACCOUNT_EXISTS`
+   - 其他 → `status=INTERNAL_ERROR`
+
+### 3.3 OP_LOGIN_REQ（未登入可呼叫）
+
+1. 解 payload：`account` / `password`。解碼失敗同上 → `DISP_CLOSE`；
+   内容不合 → `OP_LOGIN_RESP(status=INVALID_INPUT)`。
+2. `db_verify_user()`：
+   - `DB_ERR_NOT_FOUND`（含密碼錯）→ `status=INVALID_CREDENTIALS`。
+     **不記失敗次數**：封鎖表以 user_id 為 key，不存在的帳號查不到 id、
+     也無法封鎖；防爆破由「已知帳號」的失敗計數承担。
+   - `DB_ERR_ARG` / `DB_ERR_IO` → `status=INTERNAL_ERROR`
+   - `DB_OK`（帳密正確）：
+     a. `shm_is_blocked(user_id)` 為 1 → `status=ACCOUNT_BLOCKED`，不通過。
+     b. 否则 `shm_clear_login_fail(user_id)`、`session_set_user(session,
+        user_id)`，取 `db_get_username()` →
+        `OP_LOGIN_RESP(status=OK, user_id, username)`。
+3. **密码错误时**（`db_verify_user` 回 `NOT_FOUND` 且……无法区分！）：
+   見下方“記失敗次數的方式”。
+
+### 3.4 記失敗次數的方式（設計decision，见 §5 取捨）
+
+封鎖表以 `user_id` 為 key（shm.md §4 定案），但登入時只有 account。
+若「帳密錯誤」與「帳號不存在」在 db 層不可区分（防列舉設計），Worker
+就無法只对「已知帳號的密碼錯誤」記失敗。兩個选项：
+
+- **A（採用）**：给 `db.h` 加一個**唯读查询** `db_lookup_user_id(db, account,
+  *out_id)`（只回 id，不碰密码）：
+  1. `db_lookup_user_id` 查无此人 → `INVALID_CREDENTIALS`（不記失敗）。
+  2. 有此人 → `shm_is_blocked` 檢查封鎖（封鎖中直接回 `ACCOUNT_BLOCKED`，
+     不驗證密码、不累加失敗）。
+  3. 未封鎖 → `db_verify_user`：成功 → 清失敗、建 session、回 OK；
+     失敗 → `shm_record_login_fail(user_id)` → 回 `INVALID_CREDENTIALS`。
+- B：封鎖表改用 account 字串為 key。要改 shm 布局與既有测试，破坏面大，不採。
+
+### 3.5 其他 OpCode
+
+| 情境 | 回應 |
+|---|---|
+| 未登入（session.user_id == 0）且非註冊/登入指令 | `OP_ERROR_RESP(UNAUTHORIZED=2, seq 回顯)`，保留連線 |
+| 已登入但本單位未實做（房間、訊息、歷史、logout、server_info、PONG） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
+
+> 真封包層的協定錯誤（Magic、CRC、未知 OpCode 的帧）由 `net_recv_packet()`
+> 在進 dispatch 之前擋下，呼叫端直接關連線；不经过本模組。
+
+## 4. 回應封包格式（packet.md §4.3、§4.7）
+
+- `OP_REGISTER_RESP`：`status` (u16) ＋ `user_id` (u32，status=0 时)。
+- `OP_LOGIN_RESP`：`status` (u16) ＋ `user_id` (u32) ＋ `username` (string)，
+  status=0 时后两者有效；失敗时只带 status。
+- `OP_ERROR_RESP`：`error_code` (u16) ＋ `message` (string ≤ 256 B)。
+- 所有回應回顯请求封包的 `seq`。
+
+## 5. 取捨
+
+- **封鎖檢查放在密码驗證之前**（方案 A 流程 2）：封鎖中的帳號連密碼都不
+  驗證，省一次 crypt、也符合「封鎖即拒絕服務」語意。代價是登入路徑多一次
+  DB 查询（lookup + verify 两次 SELECT），登录低频，可接受。
+- **未知帳號不計失敗**：攻擊者用不存在的帳號爆破不會觸發封鎖，但也不會
+  造成任何損害（驗證必失敗）；已知帳號爆破才會被 5 次/60s 封鎖擋住。
+- **未實做 OpCode 回 INTERNAL_ERROR 而非關連線**：開發階段 client 工具鏈
+  先到位時，逐指令开放不会误伤；上线前若要求嚴格，可改為 PROTO_ERR 關線
+  （待定案，不影響本單位測試）。
+
+## 6. 測試大綱（tests/test_dispatch.c）
+
+測試手法：`socketpair` 一端当 client（呼叫端），一端给 DispatchCtx；
+真 DB（暂时档）＋真 shm（`shm_create` 独立名称）＋真 session 表。
+每個測試用 helper 读回回應封包並解碼比對 status。
+
+1. 註冊成功：回 status=OK + user_id=1；同帳號再註冊回 ACCOUNT_EXISTS。
+2. 註冊 payload 截斷（string 長度超出實際位元組）→ ERROR_RESP(PROTO_ERR) +
+   DISP_CLOSE。
+3. 註冊空帳號 / 超長帳號 → REGISTER_RESP status=INVALID_INPUT，連線保留。
+4. 登入成功：status=OK + user_id + username；session.user_id 同步更新。
+5. 密码错误：status=INVALID_CREDENTIALS；shm fail_count 累加 1。
+6. 連錯 5 次后第 6 次：status=ACCOUNT_BLOCKED；期間正确密码也进不去。
+7. 未知帳號登入：INVALID_CREDENTIALS，不 crash、不記失敗。
+8. 未登入送 OP_MSG_SEND → ERROR_RESP(UNAUTHORIZED)，seq 回顯，連線保留。
+9. 已登入送 OP_ROOM_LIST_REQ → ERROR_RESP(INTERNAL_ERROR)，連線保留。
+10. 每個封包 total_requests +1。
+
+## 7. 連動修改（本單位一併做）
+
+- `db.h/db.c`：新增 `db_lookup_user_id()`（方案 A 所需，規格：
+  成功回 DB_OK + id；無此人回 DB_ERR_NOT_FOUND；參數錯回 DB_ERR_ARG）。
+  同步更新 `docs/db.md` §4 與測試。
+## 8. 實做狀態
+
+`server/src/dispatch.c` 已落地，`tests/test_dispatch.c` 8 組測試全部通過
+（覆蓋 §6 大綱）。與設計落差：
+
+1. 測試手法：`send_req()` helper 同時負責「送請求 + 在 server 端
+   `net_recv_packet` + 呼叫 dispatch」，模擬真實 Worker 路徑；截斷測試
+   直接断言 `DISP_CLOSE` 回傳值。
+2. 登入成功但 `db_get_username` 失敗時回 INTERNAL_ERROR，session 已寫入
+   user_id（不影響安全性：後續授權檢查仍看 user_id，用戶可重登）。
+3. 本單位尚未接進 `worker.c` 的 epoll 迴圈（client 位元組目前仍丢弃）；
+   接線是下一個「Worker 整合」單位的範圍。
