@@ -194,6 +194,11 @@ static int handle_login(DispatchCtx *ctx, uint32_t session_index,
         shm_clear_login_fail(ctx->shm, user_id);
         session_t *s = session_get(ctx->sessions, session_index);
         session_set_user(s, user_id);
+        /* Online counter edge 1/2: the decrement lives in the Worker's
+         * connection teardown (docs/heartbeat.md §4). */
+        if (shm_online_add(ctx->shm) != SHM_OK) {
+            return send_login_status(ctx, hdr->seq, STATUS_INTERNAL_ERROR);
+        }
 
         char username[DB_USERNAME_MAX + 1];
         if (db_get_username(ctx->db, user_id, username,
@@ -248,6 +253,13 @@ int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
         return handle_register(ctx, hdr, payload, payload_len);
     case OP_LOGIN_REQ:
         return handle_login(ctx, session_index, hdr, payload, payload_len);
+    case OP_PONG:
+        /* Heartbeat reply: the preamble's session_touch already cleared
+         * pending_ping (any packet is a liveness proof). No response —
+         * the probe cadence carries the confirmation semantics
+         * (docs/heartbeat.md §5). Allowed unauthenticated (packet.md
+         * §4.1 whitelist). */
+        return DISP_OK;
     default:
         break;
     }

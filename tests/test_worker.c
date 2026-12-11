@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -159,6 +160,22 @@ static void send_pkt(int fd, uint16_t opcode, uint16_t seq,
     assert(net_send_all(fd, buf, (size_t)n) == 0);
 }
 
+/* Read packets until a non-PING packet arrives, answering each PING
+ * with PONG (a well-behaved client). A new connection is probed
+ * immediately (docs/heartbeat.md §2), so responses may follow an
+ * unsolicited PING. Fails on EOF. Returns the packet payload length. */
+static int recv_response(int fd, PacketHeader *hdr, uint8_t *payload,
+                         size_t cap) {
+    for (;;) {
+        int n = net_recv_packet(fd, hdr, payload, cap);
+        assert(n >= 0);
+        if (hdr->opcode != OP_PING) {
+            return n;
+        }
+        send_pkt(fd, OP_PONG, 0, NULL, 0);
+    }
+}
+
 /* --- in-process worker (pthread) for business-path tests --- */
 
 typedef struct {
@@ -294,11 +311,12 @@ static void test_garbage_header_proto_err_then_notify(void) {
     assert(write(client[1], garbage, sizeof(garbage)) ==
            (ssize_t)sizeof(garbage));
 
-    /* Best-effort PROTO_ERR response, seq = 0 (header untrustworthy) */
+    /* Best-effort PROTO_ERR response, seq = 0 (header untrustworthy).
+     * Skip the immediate first probe if it races ahead. */
     PacketHeader hdr;
     uint8_t resp[256];
-    int n = net_recv_packet(client[1], &hdr, resp, sizeof(resp));
-    assert(n > 0);
+    int n = recv_response(client[1], &hdr, resp, sizeof(resp));
+    assert(n > 0 || hdr.opcode == OP_ERROR_RESP);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(hdr.seq == 0);
     assert(rd_u16(resp) == 1); /* PROTO_ERR */
@@ -370,7 +388,7 @@ static void test_register_e2e(void) {
 
     PacketHeader hdr;
     uint8_t resp[256];
-    int got = net_recv_packet(client[1], &hdr, resp, sizeof(resp));
+    int got = recv_response(client[1], &hdr, resp, sizeof(resp));
     assert(got > 0);
     assert(hdr.opcode == OP_REGISTER_RESP);
     assert(hdr.seq == 1);
@@ -406,7 +424,7 @@ static void test_login_e2e_then_auth_routing(void) {
     n += put_str(payload + n, "pw-123");
     n += put_str(payload + n, "Carol");
     send_pkt(client[1], OP_REGISTER_REQ, 1, payload, n);
-    assert(net_recv_packet(client[1], &hdr, resp, sizeof(resp)) > 0);
+    assert(recv_response(client[1], &hdr, resp, sizeof(resp)) > 0);
     assert(rd_u16(resp) == 0);
 
     /* login */
@@ -414,7 +432,7 @@ static void test_login_e2e_then_auth_routing(void) {
     n += put_str(payload + n, "carol");
     n += put_str(payload + n, "pw-123");
     send_pkt(client[1], OP_LOGIN_REQ, 2, payload, n);
-    assert(net_recv_packet(client[1], &hdr, resp, sizeof(resp)) > 0);
+    assert(recv_response(client[1], &hdr, resp, sizeof(resp)) > 0);
     assert(hdr.opcode == OP_LOGIN_RESP);
     assert(rd_u16(resp) == 0);
     assert(rd_u32(resp + 2) == 1);
@@ -423,7 +441,7 @@ static void test_login_e2e_then_auth_routing(void) {
 
     /* logged in but unimplemented op: INTERNAL_ERROR, connection kept */
     send_pkt(client[1], OP_ROOM_LIST_REQ, 3, NULL, 0);
-    assert(net_recv_packet(client[1], &hdr, resp, sizeof(resp)) > 0);
+    assert(recv_response(client[1], &hdr, resp, sizeof(resp)) > 0);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(hdr.seq == 3);
     assert(rd_u16(resp) == 5); /* INTERNAL_ERROR */
@@ -452,7 +470,7 @@ static void test_garbage_e2e(void) {
 
     PacketHeader hdr;
     uint8_t resp[256];
-    int got = net_recv_packet(client[1], &hdr, resp, sizeof(resp));
+    int got = recv_response(client[1], &hdr, resp, sizeof(resp));
     assert(got > 0);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(rd_u16(resp) == 1); /* PROTO_ERR */
@@ -465,6 +483,124 @@ static void test_garbage_e2e(void) {
     assert(msg.count == 1);
 
     close(client[1]);
+    inproc_stop(&p);
+}
+
+/* --- slice 11: silent client gets PINGed, then recycled --- */
+
+static void test_silent_client_recycled(void) {
+    InProc p;
+    inproc_start(&p);
+    p.w.ping_interval_ms = 60; /* ms-scale test */
+    p.w.pong_miss_limit = 2;
+
+    int client[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, client) == 0);
+    send_fd(p.master_uds, client[0]);
+    close(client[0]);
+
+    /* limit+1 = 3 PINGs (seq=0, empty payload), then EOF */
+    PacketHeader hdr;
+    uint8_t buf[64];
+    for (int i = 0; i < 3; i++) {
+        int n = net_recv_packet(client[1], &hdr, buf, sizeof(buf));
+        assert(n >= 0);
+        assert(hdr.opcode == OP_PING);
+        assert(hdr.seq == 0);
+        assert(n == 0); /* empty payload */
+    }
+    /* next scan sees pending_ping > limit: hang up */
+    assert(read(client[1], buf, 1) == 0);
+
+    worker_msg_t msg;
+    read_msg(p.master_uds, &msg);
+    assert(msg.count == 1);
+
+    close(client[1]);
+    inproc_stop(&p);
+}
+
+/* --- slice 12: a PONG-answering client survives past several intervals --- */
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+}
+
+static void test_pong_keeps_connection(void) {
+    InProc p;
+    inproc_start(&p);
+    p.w.ping_interval_ms = 60;
+
+    int client[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, client) == 0);
+    send_fd(p.master_uds, client[0]);
+    close(client[0]);
+
+    /* Answer every PING with PONG for 4 intervals; the connection must
+     * survive. Then disconnect voluntarily: exactly one close notice. */
+    uint64_t deadline = mono_ms() + 240; /* 4 × 60 ms */
+    int pings = 0;
+    while (mono_ms() < deadline) {
+        PacketHeader hdr;
+        uint8_t buf[64];
+        int n = net_recv_packet(client[1], &hdr, buf, sizeof(buf));
+        assert(n >= 0); /* EOF would mean we were recycled: fail */
+        if (hdr.opcode == OP_PING) {
+            pings++;
+            send_pkt(client[1], OP_PONG, 0, NULL, 0);
+        }
+    }
+    assert(pings >= 2); /* at least a couple of probes happened */
+
+    close(client[1]);
+    worker_msg_t msg;
+    read_msg(p.master_uds, &msg);
+    assert(msg.count == 1);
+
+    inproc_stop(&p);
+}
+
+/* --- slice 13: online_users balance across login and disconnect --- */
+
+static void test_online_users_balance(void) {
+    InProc p;
+    inproc_start(&p);
+
+    int client[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, client) == 0);
+    send_fd(p.master_uds, client[0]);
+    close(client[0]);
+
+    PacketHeader hdr;
+    uint8_t resp[256];
+
+    uint8_t payload[256];
+    uint32_t n = 0;
+    n += put_str(payload + n, "carol");
+    n += put_str(payload + n, "pw-123");
+    n += put_str(payload + n, "Carol");
+    send_pkt(client[1], OP_REGISTER_REQ, 1, payload, n);
+    assert(recv_response(client[1], &hdr, resp, sizeof(resp)) > 0);
+    assert(rd_u16(resp) == 0);
+
+    n = 0;
+    n += put_str(payload + n, "carol");
+    n += put_str(payload + n, "pw-123");
+    send_pkt(client[1], OP_LOGIN_REQ, 2, payload, n);
+    assert(recv_response(client[1], &hdr, resp, sizeof(resp)) > 0);
+    assert(rd_u16(resp) == 0);
+    assert(g_shm->online_users == 1);
+
+    /* Disconnect: the logged-in session must decrement the counter
+     * before the close notice reaches the Master. */
+    close(client[1]);
+    worker_msg_t msg;
+    read_msg(p.master_uds, &msg);
+    assert(msg.count == 1);
+    assert(g_shm->online_users == 0);
+
     inproc_stop(&p);
 }
 
@@ -512,6 +648,18 @@ int main(void) {
     harness_teardown();
     harness_setup();
     test_garbage_e2e();
+
+    harness_teardown();
+    harness_setup();
+    test_silent_client_recycled();
+
+    harness_teardown();
+    harness_setup();
+    test_pong_keeps_connection();
+
+    harness_teardown();
+    harness_setup();
+    test_online_users_balance();
 
     harness_teardown();
     harness_setup();

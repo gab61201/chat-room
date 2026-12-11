@@ -25,12 +25,20 @@
 #define WORKER_SESS_CAP        4096U
 #define WORKER_SESS_MAX_ROOMS    64U
 
+/* Heartbeat defaults (docs/server.md §3.3, docs/heartbeat.md §2):
+ * probe every connection every 30 s; two consecutive misses kill it. */
+#define WORKER_PING_INTERVAL_MS 30000U
+#define WORKER_PONG_MISS_LIMIT     2U
+
 typedef struct {
     int uds_fd; /* socketpair end owned by this Worker */
     int epfd;   /* epoll fd watching uds_fd */
     session_table_t sessions; /* private per-connection states */
     DispatchCtx biz;  /* copied at start: db/shm borrowed from the caller;
                        * biz.client_fd is overwritten per event */
+    uint64_t ping_interval_ms; /* probe cadence; defaults set by
+                                * worker_start, tests may shorten */
+    uint8_t  pong_miss_limit;  /* consecutive misses before recycling */
 } Worker;
 
 /* Takes ownership of uds_fd, builds the epoll set watching EPOLLIN, and

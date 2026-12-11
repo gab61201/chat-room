@@ -239,6 +239,8 @@ static void test_login_ok(Fixture *f) {
 
     /* session identity updated */
     assert(session_get(&f->sessions, f->session_index)->user_id == 1);
+    /* online_users counted on successful login (heartbeat unit §4) */
+    assert(f->shm->online_users == 1);
     /* failure counter cleared */
     assert(f->shm->accounts[1].fail_count == 0);
 }
@@ -351,9 +353,16 @@ static void test_total_requests_counts(Fixture *f) {
     recv_resp(f, &hdr, resp, sizeof(resp));
     assert(f->shm->total_requests == 2);
 
+    /* PONG is absorbed silently: no response packet. Prove it by sending
+     * a request after it — the first response must be that request's,
+     * not a stray PONG reply. */
     send_req(f, OP_PONG, 3, NULL, 0);
-    recv_resp(f, &hdr, resp, sizeof(resp));
     assert(f->shm->total_requests == 3);
+    send_req(f, OP_ROOM_LIST_REQ, 4, NULL, 0);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP);
+    assert(hdr.seq == 4);
+    assert(f->shm->total_requests == 4);
 }
 
 /* --- main --- */

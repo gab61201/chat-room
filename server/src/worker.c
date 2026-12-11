@@ -4,13 +4,23 @@
 #include "worker.h"
 
 #include "ipc.h"
+#include "log.h"
 #include "net.h"
 
 #include <errno.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+/* CLOCK_MONOTONIC milliseconds — same time base as the session table
+ * and shm (docs/heartbeat.md §2). */
+static uint64_t worker_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+}
 
 int worker_start(int uds_fd, DispatchCtx *biz, Worker *out) {
     out->uds_fd = -1;
@@ -51,6 +61,8 @@ int worker_start(int uds_fd, DispatchCtx *biz, Worker *out) {
     out->uds_fd = uds_fd;
     out->epfd = epfd;
     out->biz = *biz; /* copy by value: the caller's ctx may be a local */
+    out->ping_interval_ms = WORKER_PING_INTERVAL_MS;
+    out->pong_miss_limit = WORKER_PONG_MISS_LIMIT;
     return 0;
 }
 
@@ -97,7 +109,7 @@ static int worker_handle_uds(Worker *w) {
      * made it into the table is not this Worker's quota: if the table is
      * full, close it silently — reporting the close would double-deduct
      * the Master's assigned counters (docs/worker_integration.md §3). */
-    if (session_add(&w->sessions, fd, 0) < 0) {
+    if (session_add(&w->sessions, fd, worker_now_ms()) < 0) {
         close(fd);
         return 0;
     }
@@ -135,10 +147,38 @@ static int worker_notify_closed(Worker *w, uint32_t count) {
     return 0;
 }
 
-/* Close a client connection and report it. Returns 0, or negative when
- * the Master channel is broken (fatal: the Master resets the quota via
- * event ③). */
+/* Drain unread input before close(): closing a socket with pending
+ * received data makes the kernel send RST instead of FIN, which can
+ * destroy responses the peer has not read yet (e.g. our ERROR_RESP).
+ * Bounded loop: a flooding peer cannot spin us forever. */
+static void worker_drain_fd(int fd) {
+    char buf[512];
+    for (int i = 0; i < 8; i++) {
+        ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n <= 0) {
+            break; /* EOF, EAGAIN, or error: nothing more to drain */
+        }
+    }
+}
+
+/* Close a client connection and report it. A logged-in session also
+ * decrements the shm online counter BEFORE the notice goes out, so the
+ * Master (or a test) observing the notice sees the balanced count
+ * (docs/heartbeat.md §4). Returns 0, or negative when the Master channel
+ * is broken (fatal: the Master resets the quota via event ③). */
 static int worker_close_client(Worker *w, int fd) {
+    /* session_get takes an index, not an fd: resolve first. */
+    int idx = session_find_fd(&w->sessions, fd);
+    session_t *s = idx >= 0 ? session_get(&w->sessions, (uint32_t)idx) : NULL;
+    if (s != NULL && s->user_id != 0) {
+        /* Underflow would mean a counter bug: log and ignore, never
+         * crash a live Worker over bookkeeping. */
+        if (shm_online_sub(w->biz.shm) != SHM_OK) {
+            log_msg(LOG_WARN, "worker: online_users underflow on fd %d close",
+                    fd);
+        }
+    }
+    worker_drain_fd(fd);
     close(fd);
     session_remove_fd(&w->sessions, fd);
     return worker_notify_closed(w, 1);
@@ -189,10 +229,56 @@ static int worker_handle_client(Worker *w, int fd) {
     return worker_close_client(w, fd);
 }
 
+/* Heartbeat sweep (docs/heartbeat.md §3): for every session whose
+ * deadline has passed, either recycle it (too many missed PONGs) or
+ * probe it with OP_PING. Returns 0, or negative when the Master channel
+ * is broken. */
+static int worker_heartbeat_scan(Worker *w, uint64_t now) {
+    for (uint32_t i = 0; i < w->sessions.cap; i++) {
+        session_t *s = session_get(&w->sessions, i);
+        if (s->fd < 0 || now < s->next_ping_at) {
+            continue; /* empty slot or not due yet */
+        }
+
+        if (s->pending_ping > w->pong_miss_limit) {
+            /* server.md §3.3 rule 3: too many misses — recycle. */
+            int rc = worker_close_client(w, s->fd);
+            if (rc < 0) return rc;
+            continue;
+        }
+
+        if (net_send_packet(s->fd, OP_PING, 0, NULL, 0) < 0) {
+            /* Client is gone: same outcome as a miss. */
+            int rc = worker_close_client(w, s->fd);
+            if (rc < 0) return rc;
+            continue;
+        }
+        s->pending_ping += 1;
+        s->next_ping_at = now + w->ping_interval_ms;
+    }
+    return 0;
+}
+
+/* Milliseconds until the next probe is due (0 = now), or -1 when no
+ * session exists and the loop may block indefinitely. */
+static int worker_next_deadline_ms(const Worker *w, uint64_t now) {
+    int timeout = -1;
+    for (uint32_t i = 0; i < w->sessions.cap; i++) {
+        session_t *s = session_get(&w->sessions, i);
+        if (s->fd < 0) continue;
+        int diff = (int)(s->next_ping_at > now ? s->next_ping_at - now : 0);
+        if (timeout < 0 || diff < timeout) {
+            timeout = diff;
+        }
+    }
+    return timeout;
+}
+
 int worker_run(Worker *w) {
     struct epoll_event evs[16];
     for (;;) {
-        int n = epoll_wait(w->epfd, evs, 16, -1);
+        uint64_t now = worker_now_ms();
+        int n = epoll_wait(w->epfd, evs, 16, worker_next_deadline_ms(w, now));
         if (n < 0) {
             if (errno == EINTR) continue;
             return -errno;
@@ -210,6 +296,10 @@ int worker_run(Worker *w) {
             int rc = worker_handle_client(w, fd);
             if (rc < 0) return rc; /* Master channel broken: die */
         }
+
+        /* Probe due connections (also fires on a bare timeout). */
+        int rc = worker_heartbeat_scan(w, worker_now_ms());
+        if (rc < 0) return rc;
     }
 }
 
