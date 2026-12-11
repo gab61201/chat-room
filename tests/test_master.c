@@ -112,10 +112,40 @@ static void test_sigint_shuts_down_and_releases_fds(void) {
     master_stop(&m);
 }
 
+/* --- slice 4: master_start creates the shm region; master_stop releases it --- */
+
+static void test_shm_region_lifecycle(void) {
+    /* Remove stale state left by a previously crashed run. */
+    shm_destroy(MASTER_SHM_NAME);
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, &m) == 0);
+
+    /* The region must exist and be zero-initialized: an independent
+     * mapping (what a Worker would do) attaches and sees clean state. */
+    shm_global_t *ext = NULL;
+    assert(shm_attach(MASTER_SHM_NAME, &ext) == SHM_OK);
+    assert(ext->online_users == 0);
+    assert(ext->total_rooms == 0);
+    assert(ext->total_requests == 0);
+    assert(ext->account_cap == MASTER_SHM_ACCOUNT_CAP);
+    shm_detach(ext);
+
+    /* Master holds its own mapping while running. */
+    assert(m.shm != NULL);
+
+    master_stop(&m);
+
+    /* Shutdown must unlink the name so a fresh server can start. */
+    shm_global_t *after = NULL;
+    assert(shm_attach(MASTER_SHM_NAME, &after) != SHM_OK);
+}
+
 int main(void) {
     test_start_allows_connect();
     test_connection_is_accepted_and_closed();
     test_sigint_shuts_down_and_releases_fds();
+    test_shm_region_lifecycle();
     printf("test_master: all passed\n");
     return 0;
 }

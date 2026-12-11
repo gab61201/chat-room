@@ -45,8 +45,11 @@ client ──TCP──> Master.accept() ──SCM_RIGHTS(fd)──> Worker_i
 
 **實做狀態（骨架）**：`server/src/master.c` 已提供 `master_start()` / `master_run()` /
 `master_stop()`（`tests/test_master.c`）：listen socket、`signalfd(SIGINT|SIGTERM)` + epoll
-迴圈、收 signal 後 graceful shutdown 皆已落地。此階段 `accept()` 到的連線會立即 `close()`
-（§2.2 的 fd 派發尚未實做）；shm 初始化與 fork 派工留待後續單位。
+迴圈、收 signal 後 graceful shutdown 皆已落地。shm 初始化已完成：`master_start()` 以
+`shm_create("/chat_shm", 1024)` 建立區域並持於 `Master.shm`，`master_stop()` 則
+`shm_detach()` + `shm_destroy()` 释放（名稱以 `MASTER_SHM_NAME` /
+`MASTER_SHM_ACCOUNT_CAP` 定義於 `master.h`）。此階段 `accept()` 到的連線會立即 `close()`
+（§2.2 的 fd 派發尚未實做）；fork 派工留待後續單位。
 
 ### 2.2 派發的是 fd，不是封包資料
 
