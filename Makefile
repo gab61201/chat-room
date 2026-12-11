@@ -5,10 +5,10 @@ LDFLAGS :=
 BUILD_DIR := build
 LIB_NAME  := $(BUILD_DIR)/libchatnet.a
 
-COMMON_SRCS := common/src/protocol.c
+COMMON_SRCS := common/src/protocol.c common/src/net.c
 COMMON_OBJS := $(patsubst common/src/%.c,$(BUILD_DIR)/common_%.o,$(COMMON_SRCS))
 
-TEST_BIN := $(BUILD_DIR)/test_protocol
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net
 
 .PHONY: all test clean
 
@@ -23,11 +23,12 @@ $(BUILD_DIR)/common_%.o: common/src/%.c | $(BUILD_DIR)
 $(LIB_NAME): $(COMMON_OBJS)
 	ar rcs $@ $^
 
-$(TEST_BIN): tests/test_protocol.c $(LIB_NAME) | $(BUILD_DIR)
+$(BUILD_DIR)/test_%: tests/test_%.c $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
 
-test: $(TEST_BIN)
-	./$(TEST_BIN)
+test: $(TEST_BINS)
+	./$(BUILD_DIR)/test_protocol
+	./$(BUILD_DIR)/test_net
 
 clean:
 	rm -rf $(BUILD_DIR)
