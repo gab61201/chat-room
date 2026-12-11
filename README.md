@@ -51,7 +51,7 @@ flowchart TB
 | `common/` | `build/libchatnet.a` | 已完成 | 共用函式庫：自訂協定編解碼、CRC32 校驗、TCP Socket 封裝（`send_all`/`recv_exact`/timeout）、Logger |
 | `tests/` | `build/test_protocol`, `build/test_net` | 開發中 | TDD 單元測試 |
 | `docs/` | `packet.md`, `server.md`, `net.md`, `log.md`, `session.md`, `db.md` | 已建立 | 協定格式、Server 架構、Socket 封裝、日誌、Session 表與 DB 模組文件 |
-| `server/` | `chat-server` | 開發中 | Master-Worker 多行程架構、IPC 同步、Writer 批次落盤、業務邏輯與 SQLite 存取（Master 骨架已完成：listen、epoll、graceful shutdown、shm 初始化、fork N 個 Worker 與 waitpid 回收；Worker 骨架已完成：epoll 迴圈、EOF 退出；Session 表與 DB accounts 模組已完成） |
+| `server/` | `chat-server` | 開發中 | Master-Worker 多行程架構、IPC 同步、業務邏輯（註冊/登入/心跳）已完成；Writer 批次落盤與聊天室業務待實做 |
 | `third_party/sqlite/` | — | 已 vendored | SQLite 3.50.4 amalgamation（零系統依賴建置，見 docs/db.md §2.1） |
 | `client/` | `chat-room` | 規劃中 | CLI 入口（狀態查詢、`-r` 註冊、`-l` 登入）與多執行緒 TUI 聊天介面 |
 | `bench/` | `chat-bench` | 規劃中 | 多執行緒壓測工具（≥ 100 連線，統計 req/s 與 avg/p50/p95/p99 延遲） |
@@ -83,10 +83,14 @@ flowchart TB
 ## 建置與測試
 
 ```bash
-# 編譯共用函式庫 (build/libchatnet.a)
+# 編譯共用函式庫 (build/libchatnet.a) 與 server (build/chat-server)
 make
 
-# 編譯並執行單元測試
+# 啟動 server（預設 0.0.0.0:8888、Worker 數 = CPU 核心數）
+./build/chat-server
+./build/chat-server -p 9000 -w 4   # 自訂埠與 Worker 數
+
+# 編譯並執行單元測試（含黑箱整合測試 test_server_main）
 make test
 
 # 清除建置產物

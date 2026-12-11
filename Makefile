@@ -19,11 +19,11 @@ SERVER_OBJS := $(patsubst server/src/%.c,$(BUILD_DIR)/server_%.o,$(SERVER_SRCS))
 SERVER_TEST_OBJS := $(BUILD_DIR)/server_master.o $(BUILD_DIR)/server_worker.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME)
 SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main
 
 .PHONY: all test clean
 
-all: $(LIB_NAME)
+all: $(LIB_NAME) $(BUILD_DIR)/chat-server
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -67,6 +67,14 @@ $(BUILD_DIR)/test_db: tests/test_db.c $(BUILD_DIR)/server_db.o $(BUILD_DIR)/thir
 $(BUILD_DIR)/test_dispatch: tests/test_dispatch.c $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) $(LDFLAGS) -lcrypt -lm -ldl -pthread -o $@
 
+# The chat-server binary: master + worker + dispatch + db + vendored sqlite.
+$(BUILD_DIR)/chat-server: server/src/main.c $(SERVER_TEST_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(SERVER_TEST_OBJS) $(LDFLAGS) $(SERVER_TEST_LDLIBS) -o $@
+
+# Black-box integration test: execs the real binary, links only libchatnet.
+$(BUILD_DIR)/test_server_main: tests/test_server_main.c $(BUILD_DIR)/chat-server $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
+
 test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_protocol
 	./$(BUILD_DIR)/test_net
@@ -77,6 +85,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_session
 	./$(BUILD_DIR)/test_db
 	./$(BUILD_DIR)/test_dispatch
+	./$(BUILD_DIR)/test_server_main
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -1,0 +1,232 @@
+#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
+/* Black-box integration test for chat-server (docs/server_main.md §4):
+ * fork + execv the real binary, speak the real wire protocol over TCP,
+ * then signal it. No server objects are linked into this test, so
+ * master_run's signalfd behaviour never pollutes the test process. */
+
+#include "net.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h> /* O_RDWR for the shm check */
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h> /* shm_open: glibc >= 2.44 declares it here, not fcntl.h */
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SERVER_BIN "./build/chat-server"
+#define TEST_PORT  18891
+
+/* --- helpers --- */
+
+static void nap_ms(int ms) {
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000 * 1000};
+    nanosleep(&ts, NULL);
+}
+
+static void rm_db(void) {
+    unlink("./build/chat.db");
+    unlink("./build/chat.db-wal");
+    unlink("./build/chat.db-shm");
+}
+
+/* master_start refuses to run while the shm name exists (by design);
+ * a previously crashed test run could leave it behind. Clear it first. */
+static void clear_shm(void) {
+    shm_unlink("/chat_shm"); /* ignore errors: may not exist */
+}
+
+static void shm_gone(void) {
+    /* MASTER_SHM_NAME from master.h, duplicated here to keep the test
+     * black-box (no server headers linked). */
+    int fd = shm_open("/chat_shm", O_RDWR, 0);
+    if (fd >= 0) {
+        close(fd);
+    }
+    assert(fd < 0); /* shm_unlink must have happened */
+}
+
+static uint16_t rd_u16(const uint8_t *p) {
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+/* Build "len (u16 BE) + bytes" string field. Returns bytes written. */
+static uint32_t put_str(uint8_t *buf, const char *s) {
+    size_t len = strlen(s);
+    buf[0] = (uint8_t)(len >> 8);
+    buf[1] = (uint8_t)(len & 0xFF);
+    memcpy(buf + 2, s, len);
+    return (uint32_t)len + 2;
+}
+
+/* Leak guard: if an assert kills the test mid-flight, the spawned
+ * server would keep the port and shm alive and poison the next run. */
+static pid_t g_child = -1;
+
+static void cleanup_child(void) {
+    if (g_child > 0) {
+        kill(g_child, SIGKILL);
+        int status;
+        waitpid(g_child, &status, 0);
+        g_child = -1;
+    }
+    shm_unlink("/chat_shm");
+    rm_db();
+}
+
+/* Fork + exec chat-server with the given args. Returns the child pid. */
+static pid_t spawn_server(char *const argv[]) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        execv(SERVER_BIN, argv);
+        fprintf(stderr, "execv failed: %s\n", strerror(errno));
+        _exit(127);
+    }
+    g_child = pid;
+    return pid;
+}
+
+/* Poll TCP connect until the server listens (up to ~2 s). Returns the
+ * fd, or -1 on timeout. */
+static int wait_listening(uint16_t port) {
+    for (int i = 0; i < 40; i++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+            return fd;
+        }
+        close(fd);
+        nap_ms(50);
+    }
+    return -1;
+}
+
+static void send_pkt(int fd, uint16_t opcode, uint16_t seq,
+                     const uint8_t *payload, uint32_t len) {
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_MAX_PAYLOAD];
+    int n = proto_encode(buf, sizeof(buf), opcode, seq, payload, len);
+    assert(n > 0);
+    assert(net_send_all(fd, buf, (size_t)n) == 0);
+}
+
+static int recv_pkt(int fd, PacketHeader *hdr, uint8_t *payload, size_t cap) {
+    return net_recv_packet(fd, hdr, payload, cap);
+}
+
+/* Read packets until a non-PING packet arrives, answering each PING
+ * with PONG. A new connection is probed immediately (heartbeat unit),
+ * so the first packet may be an unsolicited PING with empty payload —
+ * net_recv_packet would return 0 for it. */
+static void recv_response(int fd, PacketHeader *hdr, uint8_t *payload,
+                          size_t cap) {
+    for (;;) {
+        int n = recv_pkt(fd, hdr, payload, cap);
+        assert(n >= 0);
+        if (hdr->opcode != OP_PING) {
+            return;
+        }
+        send_pkt(fd, OP_PONG, 0, NULL, 0);
+    }
+}
+
+/* --- slice 1: bad arguments -> usage + exit 2 --- */
+
+static void test_bad_args_exit_2(void) {
+    char *argv[] = {(char *)SERVER_BIN, (char *)"-x", NULL};
+    pid_t pid = spawn_server(argv);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 2);
+}
+
+static void test_missing_port_value_exit_2(void) {
+    char *argv[] = {(char *)SERVER_BIN, (char *)"-p", NULL};
+    pid_t pid = spawn_server(argv);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 2);
+}
+
+/* --- slice 2: end-to-end register/login + graceful shutdown --- */
+
+static void test_e2e_register_login_shutdown(void) {
+    rm_db();
+    clear_shm();
+
+    char port_str[8];
+    snprintf(port_str, sizeof(port_str), "%u", TEST_PORT);
+    char *argv[] = {(char *)SERVER_BIN,
+                    (char *)"-p", port_str,
+                    (char *)"-w", (char *)"1",
+                    NULL};
+    pid_t pid = spawn_server(argv);
+
+    int c = wait_listening(TEST_PORT);
+    assert(c >= 0); /* server never came up */
+
+    PacketHeader hdr;
+    uint8_t resp[512];
+
+    /* register */
+    uint8_t payload[256];
+    uint32_t n = 0;
+    n += put_str(payload + n, "mainuser");
+    n += put_str(payload + n, "pw-123");
+    n += put_str(payload + n, "Main");
+    send_pkt(c, OP_REGISTER_REQ, 1, payload, n);
+    recv_response(c, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_REGISTER_RESP);
+    assert(rd_u16(resp) == 0); /* OK */
+
+    /* login */
+    n = 0;
+    n += put_str(payload + n, "mainuser");
+    n += put_str(payload + n, "pw-123");
+    send_pkt(c, OP_LOGIN_REQ, 2, payload, n);
+    recv_response(c, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_LOGIN_RESP);
+    assert(rd_u16(resp) == 0);
+    uint16_t ulen = rd_u16(resp + 6);
+    assert(ulen == 4 && memcmp(resp + 8, "Main", 4) == 0);
+
+    close(c);
+
+    /* SIGTERM: graceful shutdown, exit 0 */
+    assert(kill(pid, SIGTERM) == 0);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    g_child = -1;
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0);
+
+    /* shm released */
+    shm_gone();
+    rm_db();
+}
+
+int main(void) {
+    atexit(cleanup_child);
+    clear_shm(); /* stale state from a crashed run */
+    test_bad_args_exit_2();
+    test_missing_port_value_exit_2();
+    test_e2e_register_login_shutdown();
+
+    printf("test_server_main: all tests passed\n");
+    return 0;
+}
