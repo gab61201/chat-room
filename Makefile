@@ -8,7 +8,7 @@ THIRD_PARTY_DIR := third_party/sqlite
 # Vendored amalgamation: build it without -Wall -Wextra -Werror.
 TP_CFLAGS := -std=c11 -O2
 
-COMMON_SRCS := common/src/protocol.c common/src/net.c common/src/log.c
+COMMON_SRCS := common/src/protocol.c common/src/net.c common/src/log.c common/src/payload.c
 COMMON_OBJS := $(patsubst common/src/%.c,$(BUILD_DIR)/common_%.o,$(COMMON_SRCS))
 
 SERVER_SRCS := server/src/shm.c server/src/master.c server/src/worker.c server/src/session.c server/src/db.c server/src/dispatch.c
