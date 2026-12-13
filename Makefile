@@ -22,7 +22,7 @@ SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 CLIENT_SRCS := client/src/conn.c client/src/prompt.c client/src/link.c client/src/chat.c client/src/command.c client/src/app.c
 CLIENT_OBJS := $(patsubst client/src/%.c,$(BUILD_DIR)/client_%.o,$(CLIENT_SRCS))
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_link $(BUILD_DIR)/test_chat $(BUILD_DIR)/test_command $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_link $(BUILD_DIR)/test_chat $(BUILD_DIR)/test_command $(BUILD_DIR)/test_app $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main
 
 .PHONY: all test clean
 
@@ -67,6 +67,11 @@ $(BUILD_DIR)/test_chat: tests/test_chat.c $(BUILD_DIR)/client_chat.o $(BUILD_DIR
 
 $(BUILD_DIR)/test_command: tests/test_command.c $(BUILD_DIR)/client_command.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_command.o $(LDFLAGS) -o $@
+
+# App layer: everything in the client except the entry point and prompt.
+APP_TEST_OBJS := $(BUILD_DIR)/client_app.o $(BUILD_DIR)/client_command.o $(BUILD_DIR)/client_chat.o $(BUILD_DIR)/client_link.o $(BUILD_DIR)/client_conn.o $(LIB_NAME)
+$(BUILD_DIR)/test_app: tests/test_app.c $(APP_TEST_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(APP_TEST_OBJS) $(LDFLAGS) -pthread -o $@
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
@@ -114,6 +119,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_link
 	./$(BUILD_DIR)/test_chat
 	./$(BUILD_DIR)/test_command
+	./$(BUILD_DIR)/test_app
 	./$(BUILD_DIR)/test_net
 	./$(BUILD_DIR)/test_log
 	./$(BUILD_DIR)/test_shm
