@@ -26,7 +26,7 @@ TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/t
 
 .PHONY: all test clean
 
-all: $(LIB_NAME) $(BUILD_DIR)/chat-server
+all: $(LIB_NAME) $(BUILD_DIR)/chat-server $(BUILD_DIR)/chat-room
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -42,6 +42,10 @@ $(BUILD_DIR)/server_%.o: server/src/%.c | $(BUILD_DIR)
 
 $(BUILD_DIR)/client_%.o: client/src/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iclient/include -c $< -o $@
+
+# The chat-room binary: entry point + client objects + libchatnet.
+$(BUILD_DIR)/chat-room: client/src/main.c $(CLIENT_OBJS) $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(CLIENT_OBJS) $(LIB_NAME) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_conn: tests/test_conn.c $(BUILD_DIR)/client_conn.o $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_conn.o $(LIB_NAME) $(LDFLAGS) -o $@
