@@ -19,6 +19,9 @@ SERVER_OBJS := $(patsubst server/src/%.c,$(BUILD_DIR)/server_%.o,$(SERVER_SRCS))
 SERVER_TEST_OBJS := $(BUILD_DIR)/server_master.o $(BUILD_DIR)/server_worker.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME)
 SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 
+CLIENT_SRCS := client/src/conn.c
+CLIENT_OBJS := $(patsubst client/src/%.c,$(BUILD_DIR)/client_%.o,$(CLIENT_SRCS))
+
 TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main
 
 .PHONY: all test clean
@@ -36,6 +39,9 @@ $(LIB_NAME): $(COMMON_OBJS)
 
 $(BUILD_DIR)/server_%.o: server/src/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -c $< -o $@
+
+$(BUILD_DIR)/client_%.o: client/src/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include -c $< -o $@
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@

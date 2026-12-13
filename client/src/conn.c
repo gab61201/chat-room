@@ -1,0 +1,199 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "conn.h"
+
+#include "net.h"
+#include "payload.h"
+
+#include <netdb.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void reset_conn(CliConn *c, int fd, int timeout_ms) {
+    c->fd = fd;
+    c->next_seq = 1;
+    c->timeout_ms = timeout_ms;
+    c->last_err_code = 0;
+    c->last_err_msg[0] = '\0';
+}
+
+/* --- connection lifecycle --- */
+
+void cli_conn_init_fd(CliConn *c, int fd, int timeout_ms) {
+    if (c == NULL) {
+        return;
+    }
+    reset_conn(c, fd, timeout_ms);
+}
+
+void cli_close(CliConn *c) {
+    if (c == NULL || c->fd < 0) {
+        return;
+    }
+    close(c->fd);
+    c->fd = -1;
+}
+
+/* Blocking connect bounded by SO_SNDTIMEO (Linux applies it to
+ * connect(2)). Returns the connected fd or -1. */
+static int connect_one(const struct addrinfo *ai, int timeout_ms) {
+    int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) {
+        return -1;
+    }
+    if (timeout_ms > 0 && net_set_timeout(fd, 0, timeout_ms) != NET_OK) {
+        close(fd);
+        return -1;
+    }
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) != 0) {
+        close(fd);
+        return -1;
+    }
+    /* clear the connect bound; cli_request sets its own receive limit */
+    struct timeval zero = {0, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero, sizeof zero);
+    return fd;
+}
+
+int cli_connect(CliConn *c, const char *host, uint16_t port, int timeout_ms) {
+    if (c == NULL || host == NULL) {
+        return CLI_ERR_INVALID_ARG;
+    }
+    reset_conn(c, -1, timeout_ms);
+
+    char port_str[8];
+    snprintf(port_str, sizeof port_str, "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0) {
+        return CLI_ERR_CONNECT;
+    }
+    int fd = -1;
+    for (const struct addrinfo *ai = res; ai != NULL && fd < 0;
+         ai = ai->ai_next) {
+        fd = connect_one(ai, timeout_ms);
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        return CLI_ERR_CONNECT;
+    }
+    c->fd = fd;
+    return CLI_OK;
+}
+
+/* --- request / response --- */
+
+static uint16_t take_seq(CliConn *c) {
+    if (c->next_seq == 0) {
+        c->next_seq = 1;
+    }
+    uint16_t seq = c->next_seq++;
+    if (c->next_seq == 0) {
+        c->next_seq = 1; /* seq 0 is reserved for server-initiated packets */
+    }
+    return seq;
+}
+
+static int map_net_error(int rc) {
+    switch (rc) {
+    case NET_ERR_TIMEOUT:
+        return CLI_ERR_TIMEOUT;
+    case NET_ERR_EOF:
+        return CLI_ERR_CLOSED;
+    case NET_ERR_IO:
+        return CLI_ERR_IO;
+    default:
+        return CLI_ERR_PROTO; /* ProtoError: bad magic / CRC / size */
+    }
+}
+
+/* Records an OP_ERROR_RESP (error_code u16 + message string). A malformed
+ * body still counts as a server error, with whatever could be parsed. */
+static void record_server_error(CliConn *c, const uint8_t *p, uint32_t len) {
+    PlReader r;
+    pl_reader_init(&r, p, len);
+    c->last_err_code = 0;
+    c->last_err_msg[0] = '\0';
+    if (pl_get_u16(&r, &c->last_err_code) != PL_OK) {
+        return;
+    }
+    if (pl_get_str_copy(&r, c->last_err_msg, sizeof c->last_err_msg) !=
+        PL_OK) {
+        c->last_err_msg[0] = '\0';
+    }
+}
+
+int cli_request(CliConn *c,
+                uint16_t req_op, const void *req, uint32_t req_len,
+                uint16_t resp_op,
+                uint8_t *resp, size_t resp_cap, uint32_t *resp_len) {
+    if (c == NULL || c->fd < 0 || resp_len == NULL ||
+        (req == NULL && req_len > 0) || (resp == NULL && resp_cap > 0)) {
+        return CLI_ERR_INVALID_ARG;
+    }
+
+    uint16_t seq = take_seq(c);
+    int rc = net_send_packet(c->fd, req_op, seq, req, req_len);
+    if (rc < 0) {
+        return map_net_error(rc);
+    }
+
+    /* Full-size buffer: a packet is always read whole so the stream
+     * stays aligned even when it is then rejected. */
+    uint8_t buf[PROTO_MAX_PAYLOAD];
+    int64_t deadline = now_ms() + c->timeout_ms;
+
+    for (;;) {
+        int64_t remaining = deadline - now_ms();
+        if (remaining <= 0) {
+            return CLI_ERR_TIMEOUT;
+        }
+        if (net_set_timeout(c->fd, (int)remaining, 0) != NET_OK) {
+            return CLI_ERR_IO;
+        }
+
+        PacketHeader hdr;
+        int n = net_recv_packet(c->fd, &hdr, buf, sizeof buf);
+        if (n < 0) {
+            return map_net_error(n);
+        }
+
+        if (hdr.opcode == OP_PING) {
+            rc = net_send_packet(c->fd, OP_PONG, 0, NULL, 0);
+            if (rc < 0) {
+                return map_net_error(rc);
+            }
+            continue;
+        }
+        if (hdr.opcode == OP_ERROR_RESP && (hdr.seq == seq || hdr.seq == 0)) {
+            record_server_error(c, buf, (uint32_t)n);
+            return CLI_ERR_SERVER;
+        }
+        if (hdr.seq != seq) {
+            continue; /* push or stale response */
+        }
+        if (hdr.opcode != resp_op || (size_t)n > resp_cap) {
+            return CLI_ERR_PROTO;
+        }
+        if (n > 0) {
+            memcpy(resp, buf, (size_t)n);
+        }
+        *resp_len = (uint32_t)n;
+        return CLI_OK;
+    }
+}
