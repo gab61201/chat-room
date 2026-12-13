@@ -92,6 +92,23 @@ typedef struct {
 
 包裝函式在送出前先檢查欄位（packet.md §4.3）：帳號 1–64 bytes、密碼 1–128 bytes、
 顯示名稱 1–64 bytes，不符合時回 `CLI_ERR_INVALID_ARG`，不會送出封包。
+檢查失敗時也不會消耗 seq。
+
+包裝函式的其他共同規則：
+
+- **輸出只在成功時寫入**：業務 `status != 0` 時，`out_user_id`、`out_username` 維持原值。
+- **成功回應缺欄位**：`status = 0` 但缺少 `user_id` 或顯示名稱、`OP_SERVER_INFO_RESP`
+  不足 16 bytes，回 `CLI_ERR_PROTO`。
+- **`cli_login` 的 `username_cap`**：至少要 `CLI_USERNAME_MAX + 1`（65），否則回
+  `CLI_ERR_INVALID_ARG`。先擋掉，就不會出現「server 回了合法名稱但 buffer 放不下」的情況。
+- **`cli_logout` 對未連線的 `CliConn`**：回 `CLI_ERR_INVALID_ARG`。
+- **`cli_logout` 不等回應**：送出後立即 `cli_close`；送出失敗也一樣會關閉，並回傳對應的
+  錯誤碼。
+- **回應 buffer**：包裝函式以 `2 + 4 + 2 + CLI_USERNAME_MAX` bytes 接收回應，足以容納
+  登入回應的上限；更大的回應依 `cli_request` 規則回 `CLI_ERR_PROTO`。
+- **與現有 server 的相容性**：server 目前尚未實做 `OP_SERVER_INFO_REQ`，對真的 server
+  呼叫 `cli_server_info` 會得到 `CLI_ERR_SERVER`（`last_err_code = 5`、
+  `"not implemented"`）。註冊、登入已對真的 server 驗證過。
 
 ---
 
