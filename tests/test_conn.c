@@ -376,6 +376,231 @@ static void test_connect_refused(void) {
            CLI_ERR_INVALID_ARG);
 }
 
+/* ---------------- 2b: typed wrappers ---------------- */
+
+/* Registration payload from docs/packet.md §4.9: alice / secret / Alice */
+static const uint8_t REGISTER_PAYLOAD[22] = {
+    0x00, 0x05, 0x61, 0x6C, 0x69, 0x63, 0x65,
+    0x00, 0x06, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74,
+    0x00, 0x05, 0x41, 0x6C, 0x69, 0x63, 0x65
+};
+
+/* Asserts the client sent nothing (more) to the fake server. */
+static void assert_nothing_sent(int srv) {
+    uint8_t b;
+    ssize_t n = recv(srv, &b, 1, MSG_DONTWAIT);
+    assert(n < 0);
+}
+
+static void test_register_success(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+    const uint8_t r[6] = {0x00, 0x00, 0x00, 0x00, 0x01, 0x2C}; /* id 300 */
+    srv_send(srv, OP_REGISTER_RESP, 1, r, sizeof r);
+
+    uint32_t uid = 0;
+    assert(cli_register(&c, "alice", "secret", "Alice", &uid) == 0);
+    assert(uid == 300);
+
+    PacketHeader h;
+    uint8_t buf[64];
+    assert(srv_recv(srv, &h, buf, sizeof buf) == 22);
+    assert(h.opcode == OP_REGISTER_REQ && h.seq == 1);
+    assert(memcmp(buf, REGISTER_PAYLOAD, 22) == 0);
+
+    cli_close(&c);
+    close(srv);
+}
+
+static void test_register_business_failure(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+    const uint8_t r[2] = {0x00, 0x02}; /* ACCOUNT_EXISTS, no user_id */
+    srv_send(srv, OP_REGISTER_RESP, 1, r, sizeof r);
+
+    uint32_t uid = 77;
+    assert(cli_register(&c, "alice", "secret", "Alice", &uid) == 2);
+    assert(uid == 77);
+
+    cli_close(&c);
+    close(srv);
+}
+
+static void test_register_malformed_success(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+    const uint8_t r[2] = {0x00, 0x00}; /* OK but user_id missing */
+    srv_send(srv, OP_REGISTER_RESP, 1, r, sizeof r);
+
+    uint32_t uid = 77;
+    assert(cli_register(&c, "alice", "secret", "Alice", &uid) ==
+           CLI_ERR_PROTO);
+    assert(uid == 77);
+
+    cli_close(&c);
+    close(srv);
+}
+
+static void test_login_success(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+    const uint8_t r[] = {
+        0x00, 0x00,                         /* status OK */
+        0x00, 0x00, 0x00, 0x07,             /* user_id 7 */
+        0x00, 0x05, 'A', 'l', 'i', 'c', 'e' /* username */
+    };
+    srv_send(srv, OP_LOGIN_RESP, 1, r, sizeof r);
+
+    uint32_t uid = 0;
+    char name[CLI_USERNAME_MAX + 1];
+    assert(cli_login(&c, "alice", "secret", &uid, name, sizeof name) == 0);
+    assert(uid == 7);
+    assert(strcmp(name, "Alice") == 0);
+
+    /* account + password: first 15 bytes of the §4.9 payload */
+    PacketHeader h;
+    uint8_t buf[64];
+    assert(srv_recv(srv, &h, buf, sizeof buf) == 15);
+    assert(h.opcode == OP_LOGIN_REQ && h.seq == 1);
+    assert(memcmp(buf, REGISTER_PAYLOAD, 15) == 0);
+
+    cli_close(&c);
+    close(srv);
+}
+
+static void test_login_business_failure(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+    const uint8_t r[2] = {0x00, 0x03}; /* ACCOUNT_BLOCKED */
+    srv_send(srv, OP_LOGIN_RESP, 1, r, sizeof r);
+
+    uint32_t uid = 77;
+    char name[CLI_USERNAME_MAX + 1] = "keep";
+    assert(cli_login(&c, "alice", "bad", &uid, name, sizeof name) == 3);
+    assert(uid == 77 && strcmp(name, "keep") == 0);
+
+    cli_close(&c);
+    close(srv);
+}
+
+static void test_login_malformed_success(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+    const uint8_t r[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x07}; /* no name */
+    srv_send(srv, OP_LOGIN_RESP, 1, r, sizeof r);
+
+    uint32_t uid = 77;
+    char name[CLI_USERNAME_MAX + 1] = "keep";
+    assert(cli_login(&c, "alice", "secret", &uid, name, sizeof name) ==
+           CLI_ERR_PROTO);
+    assert(uid == 77 && strcmp(name, "keep") == 0);
+
+    cli_close(&c);
+    close(srv);
+}
+
+static void test_server_info(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+    const uint8_t r[16] = {
+        0x00, 0x00, 0x00, 0x03,                        /* online 3 */
+        0x00, 0x00, 0x00, 0x02,                        /* rooms 2 */
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05 /* 2^32 + 5 */
+    };
+    srv_send(srv, OP_SERVER_INFO_RESP, 1, r, sizeof r);
+
+    CliServerInfo info;
+    assert(cli_server_info(&c, &info) == CLI_OK);
+    assert(info.online_users == 3);
+    assert(info.total_rooms == 2);
+    assert(info.total_requests == 0x100000005ULL);
+
+    PacketHeader h;
+    uint8_t buf[16];
+    assert(srv_recv(srv, &h, buf, sizeof buf) == 0);
+    assert(h.opcode == OP_SERVER_INFO_REQ);
+
+    /* short response */
+    srv_send(srv, OP_SERVER_INFO_RESP, 2, r, 15);
+    assert(cli_server_info(&c, &info) == CLI_ERR_PROTO);
+
+    cli_close(&c);
+    close(srv);
+}
+
+static void test_logout_sends_and_closes(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+
+    assert(cli_logout(&c) == CLI_OK);
+    assert(c.fd == -1);
+
+    PacketHeader h;
+    uint8_t buf[16];
+    assert(srv_recv(srv, &h, buf, sizeof buf) == 0);
+    assert(h.opcode == OP_LOGOUT && h.seq == 1);
+    uint8_t b;
+    assert(recv(srv, &b, 1, 0) == 0); /* then EOF */
+
+    assert(cli_logout(&c) == CLI_ERR_INVALID_ARG); /* already closed */
+    close(srv);
+}
+
+static void test_wrapper_field_limits(void) {
+    CliConn c;
+    int srv;
+    make_pair(&c, &srv, SHORT_TIMEOUT_MS);
+
+    char acc65[66], pwd129[130], usr65[66];
+    memset(acc65, 'a', 65); acc65[65] = '\0';
+    memset(pwd129, 'p', 129); pwd129[129] = '\0';
+    memset(usr65, 'u', 65); usr65[65] = '\0';
+
+    uint32_t uid = 0;
+    char name[CLI_USERNAME_MAX + 1];
+
+    assert(cli_register(&c, "", "secret", "Alice", &uid) == CLI_ERR_INVALID_ARG);
+    assert(cli_register(&c, acc65, "secret", "Alice", &uid) == CLI_ERR_INVALID_ARG);
+    assert(cli_register(&c, "alice", "", "Alice", &uid) == CLI_ERR_INVALID_ARG);
+    assert(cli_register(&c, "alice", pwd129, "Alice", &uid) == CLI_ERR_INVALID_ARG);
+    assert(cli_register(&c, "alice", "secret", "", &uid) == CLI_ERR_INVALID_ARG);
+    assert(cli_register(&c, "alice", "secret", usr65, &uid) == CLI_ERR_INVALID_ARG);
+    assert(cli_register(&c, NULL, "secret", "Alice", &uid) == CLI_ERR_INVALID_ARG);
+    assert(cli_register(&c, "alice", "secret", "Alice", NULL) == CLI_ERR_INVALID_ARG);
+
+    assert(cli_login(&c, "", "secret", &uid, name, sizeof name) == CLI_ERR_INVALID_ARG);
+    assert(cli_login(&c, acc65, "secret", &uid, name, sizeof name) == CLI_ERR_INVALID_ARG);
+    assert(cli_login(&c, "alice", pwd129, &uid, name, sizeof name) == CLI_ERR_INVALID_ARG);
+    assert(cli_login(&c, "alice", "secret", &uid, name, CLI_USERNAME_MAX) == CLI_ERR_INVALID_ARG);
+    assert(cli_login(&c, "alice", "secret", &uid, NULL, sizeof name) == CLI_ERR_INVALID_ARG);
+
+    assert(cli_server_info(&c, NULL) == CLI_ERR_INVALID_ARG);
+    assert(cli_logout(NULL) == CLI_ERR_INVALID_ARG);
+
+    assert_nothing_sent(srv);
+    assert(c.next_seq == 1); /* no seq was consumed */
+
+    /* boundaries are accepted: 64 / 128 / 64 bytes */
+    char acc64[65], pwd128[129], usr64[65];
+    memset(acc64, 'a', 64); acc64[64] = '\0';
+    memset(pwd128, 'p', 128); pwd128[128] = '\0';
+    memset(usr64, 'u', 64); usr64[64] = '\0';
+    const uint8_t r[6] = {0, 0, 0, 0, 0, 1};
+    srv_send(srv, OP_REGISTER_RESP, 1, r, sizeof r);
+    assert(cli_register(&c, acc64, pwd128, usr64, &uid) == 0);
+
+    cli_close(&c);
+    close(srv);
+}
+
 int main(void) {
     test_init_fd_and_close();
     test_request_roundtrip_and_seq();
@@ -392,6 +617,15 @@ int main(void) {
     test_request_invalid_args();
     test_connect_success();
     test_connect_refused();
+    test_register_success();
+    test_register_business_failure();
+    test_register_malformed_success();
+    test_login_success();
+    test_login_business_failure();
+    test_login_malformed_success();
+    test_server_info();
+    test_logout_sends_and_closes();
+    test_wrapper_field_limits();
     printf("test_conn: all tests passed\n");
     return 0;
 }
