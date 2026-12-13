@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "conn.h"
+#include "conn_internal.h"
 
 #include "net.h"
 #include "payload.h"
@@ -98,7 +99,7 @@ int cli_connect(CliConn *c, const char *host, uint16_t port, int timeout_ms) {
 
 /* --- request / response --- */
 
-static uint16_t take_seq(CliConn *c) {
+uint16_t cli_take_seq(CliConn *c) {
     if (c->next_seq == 0) {
         c->next_seq = 1;
     }
@@ -109,7 +110,7 @@ static uint16_t take_seq(CliConn *c) {
     return seq;
 }
 
-static int map_net_error(int rc) {
+int cli_map_net_error(int rc) {
     switch (rc) {
     case NET_ERR_TIMEOUT:
         return CLI_ERR_TIMEOUT;
@@ -124,7 +125,7 @@ static int map_net_error(int rc) {
 
 /* Records an OP_ERROR_RESP (error_code u16 + message string). A malformed
  * body still counts as a server error, with whatever could be parsed. */
-static void record_server_error(CliConn *c, const uint8_t *p, uint32_t len) {
+void cli_record_server_error(CliConn *c, const uint8_t *p, uint32_t len) {
     PlReader r;
     pl_reader_init(&r, p, len);
     c->last_err_code = 0;
@@ -147,10 +148,10 @@ int cli_request(CliConn *c,
         return CLI_ERR_INVALID_ARG;
     }
 
-    uint16_t seq = take_seq(c);
+    uint16_t seq = cli_take_seq(c);
     int rc = net_send_packet(c->fd, req_op, seq, req, req_len);
     if (rc < 0) {
-        return map_net_error(rc);
+        return cli_map_net_error(rc);
     }
 
     /* Full-size buffer: a packet is always read whole so the stream
@@ -170,18 +171,18 @@ int cli_request(CliConn *c,
         PacketHeader hdr;
         int n = net_recv_packet(c->fd, &hdr, buf, sizeof buf);
         if (n < 0) {
-            return map_net_error(n);
+            return cli_map_net_error(n);
         }
 
         if (hdr.opcode == OP_PING) {
             rc = net_send_packet(c->fd, OP_PONG, 0, NULL, 0);
             if (rc < 0) {
-                return map_net_error(rc);
+                return cli_map_net_error(rc);
             }
             continue;
         }
         if (hdr.opcode == OP_ERROR_RESP && (hdr.seq == seq || hdr.seq == 0)) {
-            record_server_error(c, buf, (uint32_t)n);
+            cli_record_server_error(c, buf, (uint32_t)n);
             return CLI_ERR_SERVER;
         }
         if (hdr.seq != seq) {
@@ -328,7 +329,7 @@ int cli_logout(CliConn *c) {
         return CLI_ERR_INVALID_ARG;
     }
     /* The server answers OP_LOGOUT by hanging up (packet.md §4.3). */
-    int rc = net_send_packet(c->fd, OP_LOGOUT, take_seq(c), NULL, 0);
+    int rc = net_send_packet(c->fd, OP_LOGOUT, cli_take_seq(c), NULL, 0);
     cli_close(c);
-    return rc < 0 ? map_net_error(rc) : CLI_OK;
+    return rc < 0 ? cli_map_net_error(rc) : CLI_OK;
 }
