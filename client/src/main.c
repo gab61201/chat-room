@@ -89,39 +89,26 @@ static int parse_args(int argc, char **argv, Options *o) {
 /* Prints a business failure (status > 0, packet.md §4.8) and returns
  * EXIT_REJECTED. */
 static int report_status(int status) {
-    switch (status) {
-    case 1:  fputs("帳號或密碼錯誤\n", stderr); break;
-    case 2:  fputs("帳號已被使用\n", stderr); break;
-    case 3:  fputs("帳號因連續登入失敗暫時封鎖，請稍後再試\n", stderr); break;
-    case 9:  fputs("輸入格式不正確\n", stderr); break;
-    case 10: fputs("伺服器內部錯誤\n", stderr); break;
-    default: fprintf(stderr, "失敗（status = %d）\n", status); break;
+    const char *t = cli_status_text(status);
+    if (t != NULL) {
+        fprintf(stderr, "%s\n", t);
+    } else {
+        fprintf(stderr, "失敗（status = %d）\n", status);
     }
     return EXIT_REJECTED;
 }
 
-/* Prints a local CliError and returns EXIT_NETWORK. */
+/* Prints a local CliError and returns EXIT_NETWORK. Connection and
+ * server errors carry extra detail; the rest use cli_error_text. */
 static int report_cli_error(const CliConn *c, const Options *o, int rc) {
-    switch (rc) {
-    case CLI_ERR_CONNECT:
+    if (rc == CLI_ERR_CONNECT) {
         fprintf(stderr, "無法連線到 %s:%u\n", o->host, (unsigned)o->port);
-        break;
-    case CLI_ERR_TIMEOUT:
-        fprintf(stderr, "等待伺服器回應逾時\n");
-        break;
-    case CLI_ERR_CLOSED:
-        fprintf(stderr, "伺服器關閉了連線\n");
-        break;
-    case CLI_ERR_PROTO:
-        fprintf(stderr, "收到無法解析的伺服器回應\n");
-        break;
-    case CLI_ERR_SERVER:
+    } else if (rc == CLI_ERR_SERVER) {
         fprintf(stderr, "伺服器錯誤 %u：%s\n", (unsigned)c->last_err_code,
                 c->last_err_msg);
-        break;
-    default:
-        fprintf(stderr, "網路錯誤（%d）\n", rc);
-        break;
+    } else {
+        const char *t = cli_error_text(rc);
+        fprintf(stderr, "%s\n", t != NULL ? t : "網路錯誤");
     }
     return EXIT_NETWORK;
 }
