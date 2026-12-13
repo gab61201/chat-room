@@ -2,12 +2,17 @@
 
 #include "client_main.h"
 
+#include "app.h"
 #include "conn.h"
+#include "link.h"
 #include "prompt.h"
+#include "protocol.h"
+#include "tui.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define DEFAULT_HOST "127.0.0.1"
 #define DEFAULT_PORT 8888
@@ -181,17 +186,55 @@ static int run_register(CliConn *c, const Options *o, const Credentials *cr) {
     return code;
 }
 
+/* The chat screen after a successful login (docs/client_tui.md §5).
+ * The link owns c until it is stopped; c is closed by the caller. */
+static int run_chat(CliConn *c, const char *name) {
+    static CliLink link; /* one chat session per process */
+    static App app;
+    if (app_init(&app, &link, name) != 0) {
+        fputs("無法建立聊天畫面\n", stderr);
+        cli_logout(c);
+        return EXIT_NETWORK;
+    }
+    CliLinkHandlers h = app_handlers(&app);
+    int rc = cli_link_start(&link, c, &h, 0);
+    if (rc != CLI_OK) {
+        app_destroy(&app);
+        fputs("無法啟動收訊執行緒\n", stderr);
+        cli_logout(c);
+        return EXIT_NETWORK;
+    }
+    applog_append(&app.log, "歡迎，%s！輸入 /help 查看指令，/quit 離開", name);
+
+    int reason = tui_run(&app);
+    if (reason == 0) {
+        cli_link_send(&link, OP_LOGOUT, NULL, 0);
+    }
+    cli_link_stop(&link);
+    app_destroy(&app);
+    if (reason != 0) {
+        const char *t = cli_error_text(reason);
+        fprintf(stderr, "與伺服器的連線中斷：%s\n", t != NULL ? t : "網路錯誤");
+        return EXIT_NETWORK;
+    }
+    return EXIT_OKAY;
+}
+
 static int run_login(CliConn *c, const Options *o, const Credentials *cr) {
     uint32_t uid = 0;
     char name[CLI_USERNAME_MAX + 1];
     int code = report_result(
         c, o, cli_login(c, cr->account, cr->password, &uid, name, sizeof name));
-    if (code == EXIT_OKAY) {
-        printf("登入成功：%s（user_id = %u）\n", name, (unsigned)uid);
-        /* Unit 4 replaces this with the receiver loop and TUI. */
-        cli_logout(c);
+    if (code != EXIT_OKAY) {
+        return code;
     }
-    return code;
+    /* Scripts (stdin or stdout not a terminal) only check the login. */
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        printf("登入成功：%s（user_id = %u）\n", name, (unsigned)uid);
+        cli_logout(c);
+        return EXIT_OKAY;
+    }
+    return run_chat(c, name);
 }
 
 /* --- entry --- */
