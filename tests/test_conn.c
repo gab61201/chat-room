@@ -601,6 +601,33 @@ static void test_wrapper_field_limits(void) {
     close(srv);
 }
 
+/* ---------------- texts ---------------- */
+
+static void test_status_and_error_texts(void) {
+    /* every business status in packet.md §4.8 has its own text */
+    for (int st = 1; st <= 10; ++st) {
+        const char *t = cli_status_text(st);
+        assert(t != NULL && t[0] != '\0');
+        for (int other = 1; other < st; ++other) {
+            assert(strcmp(t, cli_status_text(other)) != 0);
+        }
+    }
+    assert(strcmp(cli_status_text(2), "帳號已被使用") == 0);
+    assert(strcmp(cli_status_text(7), "聊天室密碼錯誤") == 0);
+    assert(cli_status_text(0) == NULL);
+    assert(cli_status_text(11) == NULL);
+
+    const int errs[] = {CLI_ERR_INVALID_ARG, CLI_ERR_CONNECT, CLI_ERR_TIMEOUT,
+                        CLI_ERR_CLOSED, CLI_ERR_PROTO, CLI_ERR_SERVER,
+                        CLI_ERR_IO};
+    for (size_t i = 0; i < sizeof errs / sizeof errs[0]; ++i) {
+        assert(cli_error_text(errs[i]) != NULL);
+    }
+    assert(strcmp(cli_error_text(CLI_ERR_TIMEOUT), "等待伺服器回應逾時") == 0);
+    assert(cli_error_text(CLI_OK) == NULL);
+    assert(cli_error_text(-1) == NULL);
+}
+
 int main(void) {
     test_init_fd_and_close();
     test_request_roundtrip_and_seq();
@@ -626,6 +653,7 @@ int main(void) {
     test_server_info();
     test_logout_sends_and_closes();
     test_wrapper_field_limits();
+    test_status_and_error_texts();
     printf("test_conn: all tests passed\n");
     return 0;
 }
