@@ -22,7 +22,7 @@ SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 CLIENT_SRCS := client/src/conn.c client/src/prompt.c client/src/link.c
 CLIENT_OBJS := $(patsubst client/src/%.c,$(BUILD_DIR)/client_%.o,$(CLIENT_SRCS))
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_link $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main
 
 .PHONY: all test clean
 
@@ -56,6 +56,10 @@ $(BUILD_DIR)/test_conn: tests/test_conn.c $(BUILD_DIR)/client_conn.o $(LIB_NAME)
 
 $(BUILD_DIR)/test_prompt: tests/test_prompt.c $(BUILD_DIR)/client_prompt.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_prompt.o $(LDFLAGS) -o $@
+
+# Receiver thread: needs conn + libchatnet and pthreads.
+$(BUILD_DIR)/test_link: tests/test_link.c $(BUILD_DIR)/client_link.o $(BUILD_DIR)/client_conn.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_link.o $(BUILD_DIR)/client_conn.o $(LIB_NAME) $(LDFLAGS) -pthread -o $@
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
@@ -100,6 +104,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_payload
 	./$(BUILD_DIR)/test_conn
 	./$(BUILD_DIR)/test_prompt
+	./$(BUILD_DIR)/test_link
 	./$(BUILD_DIR)/test_net
 	./$(BUILD_DIR)/test_log
 	./$(BUILD_DIR)/test_shm
