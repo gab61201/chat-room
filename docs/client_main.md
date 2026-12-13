@@ -122,7 +122,10 @@ chat_room_main(argc, argv)：
 | `CLI_ERR_CLOSED` | `伺服器關閉了連線` |
 | `CLI_ERR_PROTO` | `收到無法解析的伺服器回應` |
 | `CLI_ERR_SERVER` | `伺服器錯誤 <code>：<message>` |
-| 其他 | `網路錯誤（<rc>）` |
+| `CLI_ERR_IO`、其他 | `網路錯誤` |
+
+業務失敗與上表（`CLI_ERR_CONNECT`、`CLI_ERR_SERVER` 以外）的文字來自 `cli_status_text` /
+`cli_error_text`（[client_conn.md](client_conn.md) §5.1），與聊天畫面共用。
 
 ### 4.2 實做備註
 
