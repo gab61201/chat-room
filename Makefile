@@ -22,7 +22,7 @@ SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 CLIENT_SRCS := client/src/conn.c client/src/prompt.c client/src/link.c client/src/chat.c client/src/command.c client/src/app.c client/src/tui_text.c client/src/tui.c
 CLIENT_OBJS := $(patsubst client/src/%.c,$(BUILD_DIR)/client_%.o,$(CLIENT_SRCS))
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_link $(BUILD_DIR)/test_chat $(BUILD_DIR)/test_command $(BUILD_DIR)/test_app $(BUILD_DIR)/test_tui_text $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_link $(BUILD_DIR)/test_chat $(BUILD_DIR)/test_command $(BUILD_DIR)/test_app $(BUILD_DIR)/test_tui_text $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main $(BUILD_DIR)/test_client_tui
 
 .PHONY: all test clean
 
@@ -46,6 +46,10 @@ $(BUILD_DIR)/client_%.o: client/src/%.c | $(BUILD_DIR)
 # The chat-room binary: entry point + client objects + libchatnet.
 $(BUILD_DIR)/chat-room: client/src/main.c $(CLIENT_OBJS) $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iclient/include $< $(CLIENT_OBJS) $(LIB_NAME) $(LDFLAGS) -lncursesw -pthread -o $@
+
+# Black-box test of the chat screen: runs chat-room in a pseudo-terminal.
+$(BUILD_DIR)/test_client_tui: tests/test_client_tui.c $(BUILD_DIR)/chat-room $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -lutil -o $@
 
 # Black-box test: execs chat-room (and chat-server), links only libchatnet.
 $(BUILD_DIR)/test_client_main: tests/test_client_main.c $(BUILD_DIR)/chat-room $(BUILD_DIR)/chat-server $(LIB_NAME) | $(BUILD_DIR)
@@ -134,6 +138,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_dispatch
 	./$(BUILD_DIR)/test_server_main
 	./$(BUILD_DIR)/test_client_main
+	./$(BUILD_DIR)/test_client_tui
 
 clean:
 	rm -rf $(BUILD_DIR)
