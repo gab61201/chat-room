@@ -197,3 +197,138 @@ int cli_request(CliConn *c,
         return CLI_OK;
     }
 }
+
+/* --- typed wrappers --- */
+
+/* A field is valid when present and 1..max bytes long (packet.md §4.3). */
+static int field_ok(const char *s, size_t max) {
+    if (s == NULL) {
+        return 0;
+    }
+    size_t n = strnlen(s, max + 1);
+    return n >= 1 && n <= max;
+}
+
+/* Upper bound for the small fixed responses handled here
+ * (status + user_id + username, or server info). */
+#define SMALL_RESP_CAP (2 + 4 + 2 + CLI_USERNAME_MAX)
+
+int cli_register(CliConn *c, const char *account, const char *password,
+                 const char *username, uint32_t *out_user_id) {
+    if (c == NULL || c->fd < 0 || out_user_id == NULL ||
+        !field_ok(account, CLI_ACCOUNT_MAX) ||
+        !field_ok(password, CLI_PASSWORD_MAX) ||
+        !field_ok(username, CLI_USERNAME_MAX)) {
+        return CLI_ERR_INVALID_ARG;
+    }
+
+    uint8_t req[3 * 2 + CLI_ACCOUNT_MAX + CLI_PASSWORD_MAX + CLI_USERNAME_MAX];
+    PlWriter w;
+    pl_writer_init(&w, req, sizeof req);
+    pl_put_str(&w, account, strlen(account));
+    pl_put_str(&w, password, strlen(password));
+    pl_put_str(&w, username, strlen(username));
+
+    uint8_t resp[SMALL_RESP_CAP];
+    uint32_t rlen = 0;
+    int rc = cli_request(c, OP_REGISTER_REQ, req, (uint32_t)w.len,
+                         OP_REGISTER_RESP, resp, sizeof resp, &rlen);
+    if (rc != CLI_OK) {
+        return rc;
+    }
+
+    PlReader r;
+    pl_reader_init(&r, resp, rlen);
+    uint16_t status;
+    if (pl_get_u16(&r, &status) != PL_OK) {
+        return CLI_ERR_PROTO;
+    }
+    if (status != 0) {
+        return status;
+    }
+    uint32_t uid;
+    if (pl_get_u32(&r, &uid) != PL_OK) {
+        return CLI_ERR_PROTO;
+    }
+    *out_user_id = uid;
+    return 0;
+}
+
+int cli_login(CliConn *c, const char *account, const char *password,
+              uint32_t *out_user_id, char *out_username, size_t username_cap) {
+    if (c == NULL || c->fd < 0 || out_user_id == NULL ||
+        out_username == NULL || username_cap < CLI_USERNAME_MAX + 1 ||
+        !field_ok(account, CLI_ACCOUNT_MAX) ||
+        !field_ok(password, CLI_PASSWORD_MAX)) {
+        return CLI_ERR_INVALID_ARG;
+    }
+
+    uint8_t req[2 * 2 + CLI_ACCOUNT_MAX + CLI_PASSWORD_MAX];
+    PlWriter w;
+    pl_writer_init(&w, req, sizeof req);
+    pl_put_str(&w, account, strlen(account));
+    pl_put_str(&w, password, strlen(password));
+
+    uint8_t resp[SMALL_RESP_CAP];
+    uint32_t rlen = 0;
+    int rc = cli_request(c, OP_LOGIN_REQ, req, (uint32_t)w.len,
+                         OP_LOGIN_RESP, resp, sizeof resp, &rlen);
+    if (rc != CLI_OK) {
+        return rc;
+    }
+
+    PlReader r;
+    pl_reader_init(&r, resp, rlen);
+    uint16_t status;
+    if (pl_get_u16(&r, &status) != PL_OK) {
+        return CLI_ERR_PROTO;
+    }
+    if (status != 0) {
+        return status;
+    }
+    /* parse into locals first so outputs stay untouched on failure */
+    uint32_t uid;
+    char name[CLI_USERNAME_MAX + 1];
+    if (pl_get_u32(&r, &uid) != PL_OK ||
+        pl_get_str_copy(&r, name, sizeof name) != PL_OK) {
+        return CLI_ERR_PROTO;
+    }
+    *out_user_id = uid;
+    memcpy(out_username, name, strlen(name) + 1);
+    return 0;
+}
+
+int cli_server_info(CliConn *c, CliServerInfo *out) {
+    if (c == NULL || c->fd < 0 || out == NULL) {
+        return CLI_ERR_INVALID_ARG;
+    }
+
+    uint8_t resp[SMALL_RESP_CAP];
+    uint32_t rlen = 0;
+    int rc = cli_request(c, OP_SERVER_INFO_REQ, NULL, 0,
+                         OP_SERVER_INFO_RESP, resp, sizeof resp, &rlen);
+    if (rc != CLI_OK) {
+        return rc;
+    }
+
+    PlReader r;
+    pl_reader_init(&r, resp, rlen);
+    CliServerInfo info;
+    if (pl_get_u32(&r, &info.online_users) != PL_OK ||
+        pl_get_u32(&r, &info.total_rooms) != PL_OK ||
+        pl_get_u64(&r, &info.total_requests) != PL_OK) {
+        return CLI_ERR_PROTO;
+    }
+    *out = info;
+    return CLI_OK;
+}
+
+int cli_logout(CliConn *c) {
+    if (c == NULL || c->fd < 0) {
+        return CLI_ERR_INVALID_ARG;
+    }
+    /* The server answers OP_LOGOUT by hanging up (packet.md §4.3). */
+    int rc = net_send_packet(c->fd, OP_LOGOUT, take_seq(c), NULL, 0);
+    cli_close(c);
+    return rc < 0 ? map_net_error(rc) : CLI_OK;
+}

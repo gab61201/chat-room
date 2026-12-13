@@ -48,4 +48,34 @@ int cli_request(CliConn *c,
                 uint16_t resp_op,
                 uint8_t *resp, size_t resp_cap, uint32_t *resp_len);
 
+/* --- typed wrappers (docs/client_conn.md §3) ---
+ * Return the server's business status (>= 0, 0 = success) or a negative
+ * CliError. Outputs are written only when the status is 0. Field limits
+ * (packet.md §4.3): account 1-64 B, password 1-128 B, username 1-64 B;
+ * violations return CLI_ERR_INVALID_ARG without sending anything. */
+
+#define CLI_ACCOUNT_MAX  64
+#define CLI_PASSWORD_MAX 128
+#define CLI_USERNAME_MAX 64
+
+typedef struct {
+    uint32_t online_users;
+    uint32_t total_rooms;
+    uint64_t total_requests;
+} CliServerInfo;
+
+int cli_register(CliConn *c, const char *account, const char *password,
+                 const char *username, uint32_t *out_user_id);
+
+/* username_cap must be at least CLI_USERNAME_MAX + 1. */
+int cli_login(CliConn *c, const char *account, const char *password,
+              uint32_t *out_user_id, char *out_username, size_t username_cap);
+
+/* Returns CLI_OK or a negative CliError. */
+int cli_server_info(CliConn *c, CliServerInfo *out);
+
+/* Sends OP_LOGOUT (no response; the server hangs up) and closes c.
+ * Returns CLI_OK or a negative CliError; c is closed either way. */
+int cli_logout(CliConn *c);
+
 #endif /* CHAT_CLIENT_CONN_H */
