@@ -91,11 +91,13 @@ int prompt_field(FILE *in, FILE *err, const char *label,
         return PROMPT_EOF;
     }
 
+    /* Echo goes off before the label appears, so nothing typed after
+     * seeing the label can be echoed. */
+    struct sigaction old_sa;
+    int hidden = secret && echo_off(fileno(in), &old_sa);
     fprintf(err, "%s：", label);
     fflush(err);
 
-    struct sigaction old_sa;
-    int hidden = secret && echo_off(fileno(in), &old_sa);
     char line[PROMPT_LINE_CAP];
     int rc = read_line(in, line);
     if (hidden) {
