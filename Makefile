@@ -22,7 +22,7 @@ SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 CLIENT_SRCS := client/src/conn.c
 CLIENT_OBJS := $(patsubst client/src/%.c,$(BUILD_DIR)/client_%.o,$(CLIENT_SRCS))
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main
 
 .PHONY: all test clean
 
@@ -42,6 +42,9 @@ $(BUILD_DIR)/server_%.o: server/src/%.c | $(BUILD_DIR)
 
 $(BUILD_DIR)/client_%.o: client/src/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iclient/include -c $< -o $@
+
+$(BUILD_DIR)/test_conn: tests/test_conn.c $(BUILD_DIR)/client_conn.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_conn.o $(LIB_NAME) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
@@ -84,6 +87,7 @@ $(BUILD_DIR)/test_server_main: tests/test_server_main.c $(BUILD_DIR)/chat-server
 test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_protocol
 	./$(BUILD_DIR)/test_payload
+	./$(BUILD_DIR)/test_conn
 	./$(BUILD_DIR)/test_net
 	./$(BUILD_DIR)/test_log
 	./$(BUILD_DIR)/test_shm
