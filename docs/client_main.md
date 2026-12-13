@@ -18,8 +18,8 @@
 
 **明確排除**：
 
-- 登入後的聊天介面（第 4 單元起）。本單位登入成功後印出結果、送 `OP_LOGOUT` 後結束；
-  第 4 單元會把這段換成進入收訊迴圈與 TUI。
+- 登入後的聊天介面：見 [client_tui.md](client_tui.md)。在終端機上登入成功會進入聊天畫面；
+  stdin 或 stdout 不是終端機時（腳本、本文件的測試）維持「印出結果、送 `OP_LOGOUT` 後結束」。
 - 斷線重連、設定檔。
 
 ## 2. 命令列介面
@@ -68,7 +68,8 @@ chat_room_main(argc, argv)：
   4. 依模式呼叫：
        無   → cli_server_info
        -r   → cli_register
-       -l   → cli_login，成功後 cli_logout
+       -l   → cli_login；成功後在終端機上進入聊天畫面（client_tui.md §5），
+              否則印出結果並 cli_logout
   5. 依結果輸出並回傳 exit code（§5）
   6. cli_close
 ```
@@ -84,7 +85,7 @@ chat_room_main(argc, argv)：
 （註冊）
 註冊成功：user_id = 7
 
-（登入）
+（登入，stdin 或 stdout 不是終端機時）
 登入成功：Alice（user_id = 7）
 ```
 
@@ -134,8 +135,11 @@ chat_room_main(argc, argv)：
 - **結果對應**：`report_result` 把包裝函式的回傳值統一轉成 exit code：`< 0` 交給
   `report_cli_error`（exit 3）、`> 0` 交給 `report_status`（exit 1）、`0` 為成功，
   註冊與登入只各自處理成功時的輸出。
-- **登入後登出**：`run_login` 成功後呼叫 `cli_logout`，之後 `chat_room_main` 的
-  `cli_close` 遇到 `fd = -1` 不做事。
+- **登入之後**：在終端機上交給 `run_chat`（聊天畫面，見 client_tui.md §5）；否則
+  `run_login` 呼叫 `cli_logout`，之後 `chat_room_main` 的 `cli_close` 遇到 `fd = -1`
+  不做事。
+- **提示與回顯**：`prompt_field` 先關閉回顯再印出標籤，看到「密碼：」後立刻輸入的內容
+  也不會被回顯。
 - **手動驗證**（以 Python `pty` 模擬終端機）：帳號會回顯、密碼不會；讀密碼時送 `^C`，
   程式 exit 130 且終端機 `ECHO` 已還原。
 
