@@ -11,6 +11,7 @@ Worker 收到完整封包後（`net_recv_packet()` 已負責收帧、驗 Magic�
 - `OP_REGISTER_REQ` → 註冊
 - `OP_LOGIN_REQ` → 登入（含 shm 封鎖表連動）
 - `OP_SERVER_INFO_REQ` → 伺服器資訊（見 §3.6）
+- `OP_LOGOUT` → 登出（見 §3.7）
 - 其餘 OpCode → 错误回應（見 §3.3），不關連線（協定層錯誤除外）
 
 **依賴（皆已就緒）**：`db.h`（accounts）、`shm.h`（封鎖表、total_requests）、
@@ -19,7 +20,6 @@ Worker 收到完整封包後（`net_recv_packet()` 已負責收帧、驗 Magic�
 **明確排除（後續單位）**：
 - 心跳（OP_PING 發送、OP_PONG 處理、超時回收）
 - 聊天室 / 訊息 / 歷史業務
-- logout
 - `online_users` 增減：登入成功(+1)與斷線清理(-1)分屬不同單位，為避免中間態
   不一致，**兩個邊都留給後續「session 生命週期／清理」單位一次接上**。
   本單位不碰 `online_users`。
@@ -122,6 +122,19 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 - 無失敗分支；回應寫入失敗回 `DISP_ERR`。
 - 不新增 shm API：以 dispatch 內私有 helper 直接取鎖讀取。
 
+### 3.7 OP_LOGOUT（需登入，packet.md §4.3）
+
+- 輸入：空 payload（多餘位元組忽略，理由同 §3.6）。
+- 未登入（`session.user_id == 0`）：不在白名單，回
+  `OP_ERROR_RESP(UNAUTHORIZED, seq 回顯)`，連線保留（§3.5 既有規則）。
+- 已登入：**不回任何封包**，回傳 `DISP_CLOSE`。收尾全部由 Worker 既有的
+  `worker_close_client()` 承擔：`online_users` 減 1（持 shm 鎖）、drain、
+  `close(fd)`、移除 session、向 Master 回報關閉計數。dispatch 本身不碰
+  `online_users` 與 session 表，避免與 Worker 收尾重複扣減。
+- 因此 `DispResult.DISP_CLOSE` 的語意擴充為「呼叫端應關閉連線」，
+  不再保證已送出 `OP_ERROR_RESP`（見 dispatch.h 註解）。
+- 無失敗分支。
+
 > 真封包層的協定錯誤（Magic、CRC、未知 OpCode 的帧）由 `net_recv_packet()`
 > 在進 dispatch 之前擋下，呼叫端直接關連線；不经过本模組。
 
@@ -186,3 +199,12 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 `test_server_info_unauthenticated`：未登入呼叫即得 16 bytes 回應、seq 回顯、
 `online_users` / `total_rooms` / `total_requests` 與 shm 一致（`total_requests`
 含本封包），連續呼叫連線保留。與設計無落差。
+
+### 8.2 OP_LOGOUT 單位（feat/server）
+
+`dispatch.c` 在授權檢查通過後對 `OP_LOGOUT` 回 `DISP_CLOSE`、不回封包；
+`tests/test_dispatch.c` 新增 `test_logout`（未登入 → UNAUTHORIZED 且連線保留；
+已登入 → `DISP_CLOSE`、client 端讀到 EOF、dispatch 不自行扣 `online_users`）。
+`dispatch.h` 的 `DISP_CLOSE` 註解同步更新。與設計無落差。`online_users` 減 1
+與 Worker 端整合由既有 `worker_close_client()` 負責，尚未新增 Worker 層
+logout 專屬測試（`test_worker` 目前不穩定，見 8.1 後記）。

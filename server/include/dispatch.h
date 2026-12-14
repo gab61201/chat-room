@@ -34,8 +34,9 @@ typedef struct {
 
 typedef enum {
     DISP_OK    = 0,   /* handled; keep the connection */
-    DISP_CLOSE = 1,   /* protocol-level error: OP_ERROR_RESP(PROTO_ERR)
-                       * already sent; caller must close the connection */
+    DISP_CLOSE = 1,   /* caller must close the connection: after a
+                       * protocol-level error (OP_ERROR_RESP(PROTO_ERR)
+                       * already sent) or after OP_LOGOUT (no response) */
     DISP_ERR   = -500 /* response write failed (client gone): caller
                        * closes and reports the close to the Master */
 } DispResult;

@@ -399,6 +399,43 @@ static void test_server_info_unauthenticated(Fixture *f) {
     assert(rd_u64(resp + 8) == 2);
 }
 
+/* --- dispatch: logout --- */
+
+static void test_logout(Fixture *f) {
+    PacketHeader hdr;
+    uint8_t resp[256];
+
+    /* not logged in: UNAUTHORIZED, connection kept (DISP_OK) */
+    int rc = send_req(f, OP_LOGOUT, 3, NULL, 0);
+    assert(rc == DISP_OK);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP);
+    assert(hdr.seq == 3);
+    assert(rd_u16(resp) == 2); /* UNAUTHORIZED */
+
+    /* log in */
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, "hank");
+    n += put_str(payload + n, "pw");
+    n += put_str(payload + n, "Hank");
+    send_req(f, OP_REGISTER_REQ, 4, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    login_with(f, "hank", "pw", 5, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 0);
+    assert(f->shm->online_users == 1);
+
+    /* logged in: caller must close, and NO packet is sent back */
+    rc = send_req(f, OP_LOGOUT, 6, NULL, 0);
+    assert(rc == DISP_CLOSE);
+    close(f->srv);          /* what the Worker does next */
+    f->srv = -1;
+    assert(net_recv_packet(f->cli, &hdr, resp, sizeof(resp)) < 0); /* EOF */
+
+    /* dispatch leaves online_users / session teardown to the Worker */
+    assert(f->shm->online_users == 1);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -442,6 +479,10 @@ int main(void) {
 
     fixture_setup(&f);
     test_server_info_unauthenticated(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_logout(&f);
     fixture_teardown(&f);
 
     printf("test_dispatch: all tests passed\n");

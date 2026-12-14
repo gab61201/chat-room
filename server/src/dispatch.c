@@ -295,5 +295,11 @@ int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
         return send_error(ctx, hdr->seq, PERR_UNAUTHORIZED,
                           "login required");
     }
+    if (hdr->opcode == OP_LOGOUT) {
+        /* No response (packet.md 4.3). The Worker's connection teardown
+         * does the online_users decrement and session removal
+         * (docs/dispatch.md 3.7). */
+        return DISP_CLOSE;
+    }
     return send_error(ctx, hdr->seq, PERR_INTERNAL, "not implemented");
 }
