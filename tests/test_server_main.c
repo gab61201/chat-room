@@ -20,7 +20,9 @@
 #include <sys/mman.h> /* shm_open: glibc >= 2.44 declares it here, not fcntl.h */
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -90,6 +92,9 @@ static pid_t spawn_server(char *const argv[]) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
+        /* An assert() abort skips atexit(): make sure the server cannot
+         * outlive the test and keep its port, shm and stdout pipe. */
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
         execv(SERVER_BIN, argv);
         fprintf(stderr, "execv failed: %s\n", strerror(errno));
         _exit(127);
@@ -354,6 +359,67 @@ static void test_e2e_messages_persisted(void) {
     rm_db();
 }
 
+/* --- slice 4: broadcast across Workers (docs/broadcast.md) --- */
+
+static void test_e2e_cross_worker_broadcast(void) {
+    rm_db();
+    clear_shm();
+
+    char port_str[8];
+    snprintf(port_str, sizeof(port_str), "%u", TEST_PORT);
+    char *argv[] = {(char *)SERVER_BIN, (char *)"-p", port_str,
+                    (char *)"-w", (char *)"2", NULL};
+    pid_t pid = spawn_server(argv);
+
+    /* least-assigned dispatch: the first two connections land on different
+     * Workers, so alice and bob can only hear each other via the Master */
+    int a = wait_listening(TEST_PORT);
+    assert(a >= 0);
+    int b = connect_to(TEST_PORT);
+    /* a push that never arrives must fail the test, not hang it */
+    struct timeval tmo = {3, 0};
+    assert(setsockopt(a, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof(tmo)) == 0);
+    assert(setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof(tmo)) == 0);
+    sign_in(a, "alice");
+    sign_in(b, "bob");
+
+    PacketHeader hdr;
+    uint8_t resp[64], payload[256];
+    uint32_t n = 0;
+    n += put_str(payload + n, "lobby");
+    payload[n++] = 0;
+    n += put_str(payload + n, "");
+    send_pkt(a, OP_ROOM_CREATE_REQ, 3, payload, n);
+    recv_response(a, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ROOM_CREATE_RESP && rd_u16(resp) == 0);
+    uint32_t room = rd_u32(resp + 2);
+    join_room(a, room, 4);
+    join_room(b, room, 3);
+
+    send_text(a, room, 5, "across workers");
+    uint8_t push[256];
+    recv_response(b, &hdr, push, sizeof(push));
+    assert(hdr.opcode == OP_MSG_PUSH && hdr.seq == 0);
+    assert(rd_u32(push) == room);
+    assert(rd_u16(push + 4) == 5 && memcmp(push + 6, "alice", 5) == 0);
+    assert(rd_u16(push + 19) == 14 && memcmp(push + 21, "across workers", 14) == 0);
+
+    /* and the other way round */
+    send_text(b, room, 4, "pong");
+    recv_response(a, &hdr, push, sizeof(push));
+    assert(hdr.opcode == OP_MSG_PUSH && memcmp(push + 6, "bob", 3) == 0);
+
+    close(a);
+    close(b);
+    assert(kill(pid, SIGTERM) == 0);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    g_child = -1;
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    shm_gone();
+    rm_db();
+}
+
 int main(void) {
     atexit(cleanup_child);
     clear_shm(); /* stale state from a crashed run */
@@ -361,6 +427,7 @@ int main(void) {
     test_missing_port_value_exit_2();
     test_e2e_register_login_shutdown();
     test_e2e_messages_persisted();
+    test_e2e_cross_worker_broadcast();
 
     printf("test_server_main: all tests passed\n");
     return 0;

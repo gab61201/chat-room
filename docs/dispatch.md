@@ -36,6 +36,7 @@ typedef struct {
     shm_global_t   *shm;       /* total_requests、封鎖表 */
     session_table_t *sessions; /* 連線 session 狀態 */
     int             writer_fd; /* 落盤佇列（writer.md §2）的傳送端；< 0 = 未接 Writer */
+    int             bcast_fd;  /* 跨 Worker 廣播通道的 Worker 端；< 0 = 無（broadcast.md） */
 } DispatchCtx;
 
 typedef enum {
@@ -185,8 +186,8 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
      資源上限；待協定補碼時改）。
 - 輸出：`OP_ROOM_JOIN_RESP`：`status=OK`(u16) ＋ `member_count`(u32)。
 - **`member_count` 為本 Worker 視角**：數本 Worker session 表中含該房的連線數
-  （含剛加入者，故 ≥ 1）。跨 Worker 的全域成員數需要廣播路由單位（單位 7）
-  才能正確，屆時改由 Master 彙整；此處不假裝精確。
+  （含剛加入者，故 ≥ 1）。跨 Worker 的全域成員數需要另一個單位（每房計數放 shm；單位 7 的廣播不含此項）
+  才能正確；此處不假裝精確。
 
 ### 3.11 OP_ROOM_LEAVE（需登入，packet.md §4.4）
 
@@ -223,8 +224,10 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
   推播一致。
 - **推播為 best-effort**：某個對端寫入失敗只略過該對端，不影響 ACK、不從這裡
   關閉它的連線（該連線自己的 epoll 事件會偵測並走既有關閉流程）。
-- **不含跨 Worker 廣播**：其他 Worker 上的成員要到單位 7 才收得到。落盤佇列由
-  Master fork 的 Writer 消化（單位 6c-2 接線；本單位只定義 dispatch 端的投遞）。
+- **跨 Worker 廣播**：本地推播之後，同一份 payload 以 `MSG_DONTWAIT` 送到廣播通道
+  （`ctx->bcast_fd >= 0` 時），由 Master 轉給其他 Worker；見 [broadcast.md](broadcast.md)。
+  接收端的房內推播是 `dispatch_deliver_push()`。落盤佇列由 Master fork 的 Writer 消化
+  （writer.md §8）。
 - **已知取捨**：對端以阻塞 `send` 寫入，慢消費者可能拖住整個 Worker 迴圈（與
   worker_integration.md §5 的阻塞讀同類風險，壓測後再改非阻塞寫）。
 

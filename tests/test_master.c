@@ -214,6 +214,54 @@ static void test_total_rooms_seeded_from_db(void) {
     rm_chat_db();
 }
 
+/* --- broadcast relay (docs/broadcast.md) --- */
+
+static void test_relay_broadcast(void) {
+    /* A hand-built Master: only n_workers / worker_alive / worker_bcast are
+     * read by the relay. rx[i] stands in for Worker i's end of its channel. */
+    int mfd[3], rx[3];
+    for (int i = 0; i < 3; i++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
+        mfd[i] = sv[0];
+        rx[i] = sv[1];
+    }
+    unsigned char alive[3] = {1, 0, 1}; /* worker 1 is dead */
+    Master m;
+    memset(&m, 0, sizeof(m));
+    m.n_workers = 3;
+    m.worker_alive = alive;
+    m.worker_bcast = mfd;
+
+    const uint8_t dg[] = "datagram-0123456789";
+    /* from worker 0: only worker 2 gets it (1 is dead, 0 is the source) */
+    assert(master_relay_broadcast(&m, 0, dg, sizeof(dg)) == 1);
+    uint8_t got[64];
+    assert(recv(rx[2], got, sizeof(got), MSG_DONTWAIT) == (ssize_t)sizeof(dg));
+    assert(memcmp(got, dg, sizeof(dg)) == 0);
+    assert(recv(rx[0], got, sizeof(got), MSG_DONTWAIT) < 0);
+    assert(recv(rx[1], got, sizeof(got), MSG_DONTWAIT) < 0);
+
+    /* from worker 2: only worker 0 */
+    assert(master_relay_broadcast(&m, 2, dg, sizeof(dg)) == 1);
+    assert(recv(rx[0], got, sizeof(got), MSG_DONTWAIT) == (ssize_t)sizeof(dg));
+    assert(recv(rx[2], got, sizeof(got), MSG_DONTWAIT) < 0);
+
+    /* a clogged Worker drops the datagram; the Master does not block */
+    static uint8_t junk[4096];
+    ssize_t rc = 0;
+    for (int i = 0; i < 100000 && rc >= 0; i++) {
+        rc = send(mfd[2], junk, sizeof(junk), MSG_DONTWAIT);
+    }
+    assert(rc < 0);
+    assert(master_relay_broadcast(&m, 0, dg, sizeof(dg)) == 0);
+
+    for (int i = 0; i < 3; i++) {
+        close(mfd[i]);
+        close(rx[i]);
+    }
+}
+
 /* --- Writer process: forked at start, reaped at stop (docs/writer.md 8) --- */
 
 static void test_writer_forked_and_reaped(void) {
@@ -466,6 +514,7 @@ int main(void) {
     test_shm_region_lifecycle();
     test_total_rooms_seeded_from_db();
     test_writer_forked_and_reaped();
+    test_relay_broadcast();
     test_fork_workers_and_reap_on_stop();
     test_zero_workers_means_sysconf_count();
     test_stop_reaps_dead_worker();

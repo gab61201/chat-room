@@ -7,6 +7,7 @@
 #include "writer.h"
 
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 
 /* Business error codes (packet.md §4.8 status values). */
@@ -574,11 +575,37 @@ static int handle_msg_send(DispatchCtx *ctx, uint32_t session_index,
         net_send_packet(peer->fd, OP_MSG_PUSH, 0, push, n);
     }
 
+    /* Hand the same payload to the Master for the other Workers
+     * (docs/broadcast.md). Best-effort and non-blocking: a full channel or
+     * a vanished Master only costs remote listeners this one message. */
+    if (ctx->bcast_fd >= 0) {
+        (void)send(ctx->bcast_fd, push, n, MSG_DONTWAIT);
+    }
+
     uint8_t ack[10] = {0, (uint8_t)STATUS_OK};
     for (int i = 0; i < 8; i++) {
         ack[2 + i] = (uint8_t)(ts >> (56 - 8 * i));
     }
     return send_response(ctx, OP_MSG_ACK, hdr->seq, ack, sizeof(ack));
+}
+
+int dispatch_deliver_push(DispatchCtx *ctx, const uint8_t *buf, uint32_t len) {
+    if (ctx == NULL || ctx->sessions == NULL || buf == NULL || len < 4) {
+        return 0;
+    }
+    uint32_t room_id = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
+                       ((uint32_t)buf[2] << 8) | buf[3];
+    int pushed = 0;
+    for (uint32_t i = 0; i < ctx->sessions->cap; i++) {
+        const session_t *peer = &ctx->sessions->slots[i];
+        if (peer->fd < 0 || !session_in_room(peer, room_id)) {
+            continue;
+        }
+        if (net_send_packet(peer->fd, OP_MSG_PUSH, 0, buf, len) == 0) {
+            pushed++;
+        }
+    }
+    return pushed;
 }
 
 /* --- entry point --- */

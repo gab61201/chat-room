@@ -52,6 +52,8 @@ typedef struct {
     int session_index;      /* the fixture connection's session slot */
     int writer_tx;          /* Writer queue: sender end (dispatch writes) */
     int writer_rx;          /* Writer queue: test reads queued datagrams */
+    int bcast_tx;           /* broadcast channel: Worker end (dispatch writes) */
+    int bcast_rx;           /* broadcast channel: test plays the Master */
 } Fixture;
 
 static void fixture_setup(Fixture *f) {
@@ -68,6 +70,10 @@ static void fixture_setup(Fixture *f) {
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, wq) == 0);
     f->writer_tx = wq[0];
     f->writer_rx = wq[1];
+    int bq[2];
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, bq) == 0);
+    f->bcast_tx = bq[0];
+    f->bcast_rx = bq[1];
 
     assert(shm_create(SHM_NAME, 64, &f->shm) == SHM_OK);
     assert(db_open(TEST_DB_PATH, &f->db) == DB_OK);
@@ -83,6 +89,8 @@ static void fixture_teardown(Fixture *f) {
     close(f->srv);
     if (f->writer_tx >= 0) close(f->writer_tx);
     close(f->writer_rx);
+    if (f->bcast_tx >= 0) close(f->bcast_tx);
+    close(f->bcast_rx);
     session_table_destroy(&f->sessions);
     db_close(f->db);
     shm_detach(f->shm);
@@ -99,6 +107,7 @@ static DispatchCtx ctx_of(Fixture *f) {
     ctx.shm = f->shm;
     ctx.sessions = &f->sessions;
     ctx.writer_fd = f->writer_tx;
+    ctx.bcast_fd = f->bcast_tx;
     return ctx;
 }
 
@@ -1008,6 +1017,137 @@ static void test_msg_send_without_writer(Fixture *f) {
     assert(n == 10 && hdr.opcode == OP_MSG_ACK && rd_u16(resp) == 0);
 }
 
+/* --- dispatch: cross-Worker broadcast (docs/broadcast.md) --- */
+
+static void test_msg_send_broadcasts(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+    Peer a = add_peer(f, 77, room);
+
+    assert(msg_send_req(f, 12, room, "hello", 5) == DISP_OK);
+    PacketHeader hdr;
+    uint8_t resp[64];
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && hdr.opcode == OP_MSG_ACK && rd_u16(resp) == 0);
+    uint64_t ts = rd_u64(resp + 2);
+
+    /* the local peer's push payload ... */
+    uint8_t push[128];
+    int pn = net_recv_packet(a.rd, &hdr, push, sizeof(push));
+    assert(hdr.opcode == OP_MSG_PUSH && pn == 26);
+
+    /* ... is exactly the one datagram handed to the Master */
+    uint8_t dg[128];
+    ssize_t r = recv(f->bcast_rx, dg, sizeof(dg), MSG_DONTWAIT);
+    assert(r == pn && memcmp(dg, push, (size_t)pn) == 0);
+    assert(rd_u32(dg) == room && rd_u64(dg + 11) == ts);
+    assert(nothing_pending(f->bcast_rx));
+
+    /* rejected sends are not broadcast */
+    assert(msg_send_req(f, 13, room, "", 0) == DISP_OK);
+    net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(msg_send_req(f, 14, 9999, "x", 1) == DISP_OK);
+    net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(nothing_pending(f->bcast_rx));
+
+    peer_close(&a);
+}
+
+static void test_msg_send_broadcast_full(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+    Peer a = add_peer(f, 77, room);
+
+    /* clog the channel until a send would block */
+    static uint8_t junk[4096];
+    memset(junk, 'j', sizeof(junk));
+    ssize_t rc = 0;
+    for (int i = 0; i < 100000 && rc >= 0; i++) {
+        rc = send(f->bcast_tx, junk, sizeof(junk), MSG_DONTWAIT);
+    }
+    assert(rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    /* best-effort: the sender still gets its ACK, local peers still hear it */
+    assert(msg_send_req(f, 20, room, "still ok", 8) == DISP_OK);
+    PacketHeader hdr;
+    uint8_t resp[64];
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && hdr.opcode == OP_MSG_ACK && rd_u16(resp) == 0);
+    uint8_t push[128];
+    net_recv_packet(a.rd, &hdr, push, sizeof(push));
+    assert(hdr.opcode == OP_MSG_PUSH);
+
+    peer_close(&a);
+}
+
+static void test_msg_send_without_bcast(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+
+    close(f->bcast_tx);
+    f->bcast_tx = -1; /* no channel: nothing is broadcast, the send works */
+    assert(msg_send_req(f, 12, room, "hi", 2) == DISP_OK);
+    PacketHeader hdr;
+    uint8_t resp[64];
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && hdr.opcode == OP_MSG_ACK && rd_u16(resp) == 0);
+}
+
+/* A broadcast payload as another Worker would have produced it. */
+static uint32_t make_push(uint8_t *out, uint32_t room, const char *name,
+                          uint64_t ts, const char *text) {
+    uint32_t n = 0;
+    for (int i = 0; i < 4; i++) out[n++] = (uint8_t)(room >> (24 - 8 * i));
+    n += put_str(out + n, name);
+    for (int i = 0; i < 8; i++) out[n++] = (uint8_t)(ts >> (56 - 8 * i));
+    n += put_str(out + n, text);
+    return n;
+}
+
+static void test_deliver_push(Fixture *f) {
+    Peer a = add_peer(f, 77, 5);   /* in room 5 */
+    Peer b = add_peer(f, 78, 5);   /* in room 5 */
+    Peer c = add_peer(f, 79, 6);   /* in room 6 */
+
+    uint8_t buf[128];
+    uint32_t n = make_push(buf, 5, "zed", 1234567890123ULL, "from afar");
+    DispatchCtx ctx = ctx_of(f);
+    assert(dispatch_deliver_push(&ctx, buf, n) == 2);
+
+    PacketHeader hdr;
+    uint8_t got[128];
+    int fds[2] = {a.rd, b.rd};
+    for (int i = 0; i < 2; i++) {
+        int gn = net_recv_packet(fds[i], &hdr, got, sizeof(got));
+        assert(hdr.opcode == OP_MSG_PUSH && hdr.seq == 0);
+        assert((uint32_t)gn == n && memcmp(got, buf, n) == 0);
+    }
+    assert(nothing_pending(c.rd));
+    assert(nothing_pending(f->cli)); /* the fixture's own session is in no room */
+
+    /* a connection that vanished is skipped, the others still get it */
+    close(a.rd);
+    a.rd = -1;
+    assert(dispatch_deliver_push(&ctx, buf, n) >= 1);
+    int gn = net_recv_packet(b.rd, &hdr, got, sizeof(got));
+    assert((uint32_t)gn == n);
+
+    /* too short to carry a room id: ignored */
+    assert(dispatch_deliver_push(&ctx, buf, 3) == 0);
+    assert(dispatch_deliver_push(&ctx, buf, 0) == 0);
+    assert(nothing_pending(b.rd));
+
+    peer_close(&a);
+    peer_close(&b);
+    peer_close(&c);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -1103,6 +1243,22 @@ int main(void) {
 
     fixture_setup(&f);
     test_msg_send_without_writer(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_msg_send_broadcasts(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_msg_send_broadcast_full(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_msg_send_without_bcast(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_deliver_push(&f);
     fixture_teardown(&f);
 
     printf("test_dispatch: all tests passed\n");

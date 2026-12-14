@@ -34,6 +34,10 @@ typedef struct {
                                  * (docs/writer.md); < 0 = no Writer, the
                                  * persistence step of OP_MSG_SEND is
                                  * skipped. Every constructor must set it. */
+    int              bcast_fd;  /* Worker end of the broadcast channel
+                                 * (docs/broadcast.md); < 0 = none, nothing
+                                 * is broadcast. Every constructor must set
+                                 * it. */
 } DispatchCtx;
 
 typedef enum {
@@ -52,5 +56,12 @@ typedef enum {
 int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
                     const PacketHeader *hdr,
                     const uint8_t *payload, uint32_t payload_len);
+
+/* Deliver one broadcast datagram (an OP_MSG_PUSH payload, docs/broadcast.md)
+ * to every connection of this Worker whose session is in the room named by
+ * its first 4 bytes. Best-effort: a failing peer is skipped. Payloads
+ * shorter than 4 bytes are ignored. Returns the number of connections
+ * written to. */
+int dispatch_deliver_push(DispatchCtx *ctx, const uint8_t *buf, uint32_t len);
 
 #endif /* CHAT_DISPATCH_H */
