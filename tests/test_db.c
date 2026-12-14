@@ -379,6 +379,132 @@ static void test_rooms(void) {
     with_db(t_room_verify_password);
 }
 
+/* --- messages (docs/db.md 9.4) --- */
+
+static DbMessage mk(uint32_t room, uint32_t sender, uint64_t ts,
+                    const char *text) {
+    DbMessage m = {room, sender, ts, text, (uint32_t)strlen(text)};
+    return m;
+}
+
+static int t_msg_roundtrip(Db *db) {
+    uint32_t alice = 0, bob = 0;
+    assert(db_register_user(db, "alice", "pw", "Alice", &alice) == DB_OK);
+    assert(db_register_user(db, "bob", "pw", "Bob", &bob) == DB_OK);
+
+    DbMessage batch[3] = {mk(1, alice, 1000, "hello"),
+                          mk(1, bob, 1001, "hi alice"),
+                          mk(1, alice, 1002, "how are you")};
+    assert(db_insert_messages(db, batch, 3) == DB_OK);
+    assert(db_insert_messages(db, NULL, 0) == DB_OK); /* empty batch: no-op */
+    assert(db_init_schema(db) == DB_OK);              /* data survives */
+
+    static DbHistoryMsg out[DB_HISTORY_MAX];
+    size_t n = 99;
+    assert(db_load_history(db, 1, 50, out, &n) == DB_OK);
+    assert(n == 3);
+    assert(strcmp(out[0].sender_name, "Alice") == 0 && out[0].server_ts_ms == 1000);
+    assert(out[0].content_len == 5 && strcmp(out[0].content, "hello") == 0);
+    assert(strcmp(out[1].sender_name, "Bob") == 0 && out[1].server_ts_ms == 1001);
+    assert(strcmp(out[2].content, "how are you") == 0);
+    return 0;
+}
+
+static int t_msg_validation_and_atomicity(Db *db) {
+    uint32_t u = 0;
+    assert(db_register_user(db, "alice", "pw", "Alice", &u) == DB_OK);
+    static char big[DB_MSG_CONTENT_MAX + 1];
+    memset(big, 'x', sizeof(big));
+    static DbHistoryMsg out[DB_HISTORY_MAX];
+    size_t n = 0;
+
+    /* a bad message in the middle: nothing from the batch is written */
+    DbMessage bad_mid[3] = {mk(1, u, 1, "good-1"),
+                            {1, u, 2, "x", 0},      /* empty content */
+                            mk(1, u, 3, "good-2")};
+    assert(db_insert_messages(db, bad_mid, 3) == DB_ERR_ARG);
+    assert(db_load_history(db, 1, 50, out, &n) == DB_OK && n == 0);
+
+    /* individual argument checks */
+    DbMessage one = mk(1, u, 1, "ok");
+    assert(db_insert_messages(NULL, &one, 1) == DB_ERR_ARG);
+    assert(db_insert_messages(db, NULL, 1) == DB_ERR_ARG);
+    DbMessage m = one; m.content = NULL;
+    assert(db_insert_messages(db, &m, 1) == DB_ERR_ARG);
+    m = one; m.room_id = 0;
+    assert(db_insert_messages(db, &m, 1) == DB_ERR_ARG);
+    m = one; m.sender_id = 0;
+    assert(db_insert_messages(db, &m, 1) == DB_ERR_ARG);
+    m = one; m.content = big; m.content_len = DB_MSG_CONTENT_MAX + 1;
+    assert(db_insert_messages(db, &m, 1) == DB_ERR_ARG);
+
+    /* exactly the maximum round-trips */
+    m = one; m.content = big; m.content_len = DB_MSG_CONTENT_MAX;
+    assert(db_insert_messages(db, &m, 1) == DB_OK);
+    assert(db_load_history(db, 1, 1, out, &n) == DB_OK && n == 1);
+    assert(out[0].content_len == DB_MSG_CONTENT_MAX);
+    assert(memcmp(out[0].content, big, DB_MSG_CONTENT_MAX) == 0);
+    return 0;
+}
+
+static int t_msg_history_window(Db *db) {
+    uint32_t u = 0;
+    assert(db_register_user(db, "alice", "pw", "Alice", &u) == DB_OK);
+    static DbHistoryMsg out[DB_HISTORY_MAX];
+    size_t n = 99;
+
+    /* empty room, and limit bounds */
+    assert(db_load_history(db, 1, 10, out, &n) == DB_OK && n == 0);
+    assert(db_load_history(db, 1, 0, out, &n) == DB_ERR_ARG);
+    assert(db_load_history(db, 1, DB_HISTORY_MAX + 1, out, &n) == DB_ERR_ARG);
+    assert(db_load_history(NULL, 1, 10, out, &n) == DB_ERR_ARG);
+    assert(db_load_history(db, 1, 10, NULL, &n) == DB_ERR_ARG);
+    assert(db_load_history(db, 1, 10, out, NULL) == DB_ERR_ARG);
+
+    DbMessage batch[6] = {mk(1, u, 10, "m1"), mk(1, u, 20, "m2"),
+                          mk(2, u, 15, "other-room"), mk(1, u, 30, "m3"),
+                          mk(1, u, 40, "m4"), mk(1, u, 50, "m5")};
+    assert(db_insert_messages(db, batch, 6) == DB_OK);
+
+    /* newest 3 of room 1, oldest first; room 2 never leaks in */
+    assert(db_load_history(db, 1, 3, out, &n) == DB_OK && n == 3);
+    assert(strcmp(out[0].content, "m3") == 0);
+    assert(strcmp(out[1].content, "m4") == 0);
+    assert(strcmp(out[2].content, "m5") == 0);
+    assert(db_load_history(db, 2, 50, out, &n) == DB_OK && n == 1);
+    assert(strcmp(out[0].content, "other-room") == 0);
+
+    /* equal timestamps keep insertion order */
+    DbMessage ties[3] = {mk(3, u, 100, "t1"), mk(3, u, 100, "t2"),
+                         mk(3, u, 100, "t3")};
+    assert(db_insert_messages(db, ties, 3) == DB_OK);
+    assert(db_load_history(db, 3, 50, out, &n) == DB_OK && n == 3);
+    assert(strcmp(out[0].content, "t1") == 0 && strcmp(out[2].content, "t3") == 0);
+    return 0;
+}
+
+static int t_msg_utf8(Db *db) {
+    uint32_t u = 0;
+    assert(db_register_user(db, "alice", "pw", "愛麗絲", &u) == DB_OK);
+    const char *text = "你好，世界 🌏";
+    DbMessage m = mk(1, u, 7, text);
+    assert(db_insert_messages(db, &m, 1) == DB_OK);
+    static DbHistoryMsg out[DB_HISTORY_MAX];
+    size_t n = 0;
+    assert(db_load_history(db, 1, 5, out, &n) == DB_OK && n == 1);
+    assert(out[0].content_len == strlen(text));
+    assert(strcmp(out[0].content, text) == 0);
+    assert(strcmp(out[0].sender_name, "愛麗絲") == 0);
+    return 0;
+}
+
+static void test_messages(void) {
+    with_db(t_msg_roundtrip);
+    with_db(t_msg_validation_and_atomicity);
+    with_db(t_msg_history_window);
+    with_db(t_msg_utf8);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -389,6 +515,7 @@ int main(void) {
     test_get_username();
     test_lookup_user_id();
     test_rooms();
+    test_messages();
 
     printf("test_db: all tests passed\n");
     return 0;

@@ -160,7 +160,16 @@ int db_init_schema(Db *db) {
         "  is_private    INTEGER NOT NULL,"
         "  password_hash TEXT,"
         "  created_ms    INTEGER NOT NULL"
-        ");");
+        ");"
+        "CREATE TABLE IF NOT EXISTS messages ("
+        "  id           INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  room_id      INTEGER NOT NULL,"
+        "  sender_id    INTEGER NOT NULL,"
+        "  server_ts_ms INTEGER NOT NULL,"
+        "  content      TEXT    NOT NULL"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_messages_room_ts"
+        "  ON messages(room_id, server_ts_ms, id);");
 }
 
 /* --- register --- */
@@ -484,5 +493,109 @@ int db_count_rooms(Db *db, uint32_t *out_count) {
     }
     *out_count = (uint32_t)sqlite3_column_int64(stmt, 0);
     sqlite3_finalize(stmt);
+    return DB_OK;
+}
+
+/* --- messages (docs/db.md §9) --- */
+
+int db_insert_messages(Db *db, const DbMessage *msgs, size_t n) {
+    if (db == NULL || db->h == NULL || (msgs == NULL && n > 0)) {
+        return DB_ERR_ARG;
+    }
+    /* Validate the whole batch before touching the DB: a bad message must
+     * not leave a partial batch behind. */
+    for (size_t i = 0; i < n; i++) {
+        if (msgs[i].content == NULL || msgs[i].content_len == 0 ||
+            msgs[i].content_len > DB_MSG_CONTENT_MAX ||
+            msgs[i].room_id == 0 || msgs[i].sender_id == 0) {
+            return DB_ERR_ARG;
+        }
+    }
+    if (n == 0) {
+        return DB_OK;
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    if (exec_no_rows(db->h, "BEGIN;") != DB_OK) {
+        return DB_ERR_IO;
+    }
+    int rc = sqlite3_prepare_v2(db->h,
+        "INSERT INTO messages(room_id, sender_id, server_ts_ms, content)"
+        " VALUES(?1, ?2, ?3, ?4);", -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        exec_no_rows(db->h, "ROLLBACK;");
+        return DB_ERR_IO;
+    }
+    for (size_t i = 0; i < n; i++) {
+        sqlite3_bind_int64(stmt, 1, (sqlite3_int64)msgs[i].room_id);
+        sqlite3_bind_int64(stmt, 2, (sqlite3_int64)msgs[i].sender_id);
+        sqlite3_bind_int64(stmt, 3, (sqlite3_int64)msgs[i].server_ts_ms);
+        sqlite3_bind_text(stmt, 4, msgs[i].content,
+                          (int)msgs[i].content_len, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            exec_no_rows(db->h, "ROLLBACK;");
+            return DB_ERR_IO;
+        }
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+    if (exec_no_rows(db->h, "COMMIT;") != DB_OK) {
+        exec_no_rows(db->h, "ROLLBACK;");
+        return DB_ERR_IO;
+    }
+    return DB_OK;
+}
+
+int db_load_history(Db *db, uint32_t room_id, uint32_t limit,
+                    DbHistoryMsg *out, size_t *out_count) {
+    if (db == NULL || db->h == NULL || out == NULL || out_count == NULL ||
+        limit == 0 || limit > DB_HISTORY_MAX) {
+        return DB_ERR_ARG;
+    }
+
+    /* Inner query picks the newest `limit`; the outer one flips them into
+     * chronological order. */
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db->h,
+        "SELECT name, ts, content FROM ("
+        "  SELECT m.id AS id, COALESCE(a.username, '') AS name,"
+        "         m.server_ts_ms AS ts, m.content AS content"
+        "  FROM messages m LEFT JOIN accounts a ON a.id = m.sender_id"
+        "  WHERE m.room_id = ?1"
+        "  ORDER BY m.server_ts_ms DESC, m.id DESC LIMIT ?2)"
+        " ORDER BY ts ASC, id ASC;", -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return DB_ERR_IO;
+    }
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)room_id);
+    sqlite3_bind_int64(stmt, 2, (sqlite3_int64)limit);
+
+    size_t n = 0;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW && n < limit) {
+        DbHistoryMsg *m = &out[n];
+        const char *name = (const char *)sqlite3_column_text(stmt, 0);
+        strncpy(m->sender_name, name != NULL ? name : "", DB_USERNAME_MAX);
+        m->sender_name[DB_USERNAME_MAX] = '\0';
+        m->server_ts_ms = (uint64_t)sqlite3_column_int64(stmt, 1);
+        const void *text = sqlite3_column_blob(stmt, 2);
+        int len = sqlite3_column_bytes(stmt, 2);
+        if (len < 0 || (size_t)len > DB_MSG_CONTENT_MAX) {
+            len = 0;
+        }
+        if (len > 0) {
+            memcpy(m->content, text, (size_t)len);
+        }
+        m->content[len] = '\0';
+        m->content_len = (uint32_t)len;
+        n++;
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        return DB_ERR_IO;
+    }
+    *out_count = n;
     return DB_OK;
 }

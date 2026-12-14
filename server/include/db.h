@@ -116,4 +116,36 @@ int db_count_rooms(Db *db, uint32_t *out_count);
  * returns DB_ERR_ARG. */
 int db_verify_room_password(Db *db, uint32_t room_id, const char *password);
 
+/* --- messages (docs/db.md §9) --- */
+
+#define DB_MSG_CONTENT_MAX  4096U
+#define DB_HISTORY_MAX      200U
+
+typedef struct {
+    uint32_t    room_id;       /* non-zero */
+    uint32_t    sender_id;     /* non-zero */
+    uint64_t    server_ts_ms;
+    const char *content;       /* need not be NUL-terminated */
+    uint32_t    content_len;   /* 1..DB_MSG_CONTENT_MAX */
+} DbMessage;
+
+typedef struct {
+    char     sender_name[DB_USERNAME_MAX + 1];
+    uint64_t server_ts_ms;
+    uint32_t content_len;
+    char     content[DB_MSG_CONTENT_MAX + 1]; /* NUL-terminated for convenience */
+} DbHistoryMsg;
+
+/* Insert n messages in ONE transaction. n == 0 is a no-op. Every message
+ * is validated first: any bad one returns DB_ERR_ARG and nothing is
+ * written. A sqlite failure mid-batch rolls the whole batch back and
+ * returns DB_ERR_IO. */
+int db_insert_messages(Db *db, const DbMessage *msgs, size_t n);
+
+/* Newest `limit` (1..DB_HISTORY_MAX, else DB_ERR_ARG) messages of a room,
+ * oldest first, into out (capacity >= limit). The count is returned via
+ * *out_count. Ties on the timestamp are ordered by insertion. */
+int db_load_history(Db *db, uint32_t room_id, uint32_t limit,
+                    DbHistoryMsg *out, size_t *out_count);
+
 #endif /* CHAT_DB_H */

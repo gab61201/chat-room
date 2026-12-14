@@ -251,3 +251,94 @@ int db_verify_room_password(Db *db, uint32_t room_id, const char *password);
 `t_room_count`。`master_start()` 於 fork 前以它播種 shm `total_rooms`（見
 server.md §2.1），`tests/test_master.c` 新增 `test_total_rooms_seeded_from_db`
 （預建 2 房 → `master_start` 後 Master 與獨立 attach 的映射皆為 2）。
+
+## 9. messages 表與批次寫入／歷史讀取（feat/server 單位 6a）
+
+供 Writer 批次落盤（server.md §5）與歷史查詢（`OP_HISTORY_REQ`，單位 8）使用。
+本節只做 DB 層，不含 Writer 行程與 IPC。
+
+### 9.1 Schema
+
+```sql
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id      INTEGER NOT NULL,
+    sender_id    INTEGER NOT NULL,   -- accounts.id
+    server_ts_ms INTEGER NOT NULL,   -- Unix epoch ms（OP_MSG_ACK 回的那個值）
+    content      TEXT    NOT NULL    -- UTF-8，1..4096 B
+);
+CREATE INDEX IF NOT EXISTS idx_messages_room_ts
+    ON messages(room_id, server_ts_ms, id);
+```
+
+由 `db_init_schema()` 一併建立（冪等）。**不存 `sender_name`**：顯示名稱在讀歷史時
+以 `LEFT JOIN accounts` 取得（帳號不可改名也不可刪除，無一致性問題）；索引涵蓋
+「某房最新 N 則」的查詢。不設外鍵：Writer 是 write-behind，不應因參照檢查拖慢批次。
+
+### 9.2 介面
+
+```c
+#define DB_MSG_CONTENT_MAX  4096U
+#define DB_HISTORY_MAX      200U   /* 單次歷史查詢筆數上限（packet.md §4.6） */
+
+typedef struct {
+    uint32_t    room_id;       /* 非 0 */
+    uint32_t    sender_id;     /* 非 0 */
+    uint64_t    server_ts_ms;
+    const char *content;       /* 不要求 NUL 結尾；長度由 content_len 決定 */
+    uint32_t    content_len;   /* 1..DB_MSG_CONTENT_MAX */
+} DbMessage;
+
+typedef struct {
+    char     sender_name[DB_USERNAME_MAX + 1];
+    uint64_t server_ts_ms;
+    uint32_t content_len;
+    char     content[DB_MSG_CONTENT_MAX + 1];   /* NUL 結尾（便利用，長度以 content_len 為準） */
+} DbHistoryMsg;                                  /* 約 4.2 KB：呼叫端以 static / heap 配置陣列 */
+
+/* 在**單一交易**內寫入 n 則訊息（BEGIN; INSERT × n; COMMIT）。n == 0 為 no-op 回
+ * DB_OK。先檢查全部參數：任何一則不合（NULL content、長度 0 或超限、room_id /
+ * sender_id 為 0）即回 DB_ERR_ARG 且**一則都不寫**。寫入途中 sqlite 失敗則
+ * ROLLBACK 並回 DB_ERR_IO（整批不留痕，呼叫端可整批重試或丟棄）。 */
+int db_insert_messages(Db *db, const DbMessage *msgs, size_t n);
+
+/* 取房間最新 limit 則（1..DB_HISTORY_MAX，否則 DB_ERR_ARG），**依時間順序
+ * 舊 → 新** 寫入 out（容量 ≥ limit），實際筆數經 *out_count 帶回（房間沒有訊息
+ * 為 0）。同時間戳以 id（寫入順序）判先後。不檢查房間是否存在。 */
+int db_load_history(Db *db, uint32_t room_id, uint32_t limit,
+                    DbHistoryMsg *out, size_t *out_count);
+```
+
+### 9.3 取捨
+
+- **整批先驗證再寫**：Writer 湊批後若混入一則壞資料，不會讓同批好訊息一起被
+  拖下水；上游（dispatch）本就保證內容合法，這裡是縱深防禦。
+- **以 `content_len` 而非 `strlen`**：Writer 的佇列是二進位緩衝，不必先複製成
+  C 字串。
+- **`DbHistoryMsg` 內嵌 4 KB 內容**：歷史 handler 最多 200 筆約 840 KB，由
+  handler 以 static 緩衝承接；整包仍受 64 KB 回應上限截斷（單位 8 處理）。
+- **不在本單位**：Writer 行程、UDS 佇列、背壓、`OP_HISTORY_REQ` handler。
+
+### 9.4 測試大綱（tests/test_db.c）
+
+1. 批次寫入 3 則後讀回：欄位與順序正確、sender_name 由 accounts 帶出。
+2. `n == 0` 為 no-op；重複 `db_init_schema` 不影響既有訊息。
+3. 原子性：批內有一則 `content_len == 0` → `DB_ERR_ARG`，且批內其他訊息未寫入。
+4. 參數：NULL db、`msgs == NULL && n > 0`、NULL content、超長（4097 B）、room_id 0、
+   sender_id 0 皆回 `DB_ERR_ARG`；恰好 4096 B 可往返。
+5. 歷史：寫 5 則取 limit 3 → 最新 3 則且舊→新；不同房間互不干擾；空房 0 筆；
+   limit 0 或 201 回 `DB_ERR_ARG`；同時間戳以寫入順序排序。
+6. 多位元組 UTF-8（中文）內容往返無損。
+
+### 9.5 實做狀態（6a）
+
+`db_insert_messages()` / `db_load_history()` 已落地，`tests/test_db.c` 新增
+`test_messages`（4 組，覆蓋 §9.4 大綱）全部通過；完整 `make test` 無回歸。
+與設計落差：
+
+1. 讀歷史以內層 `ORDER BY ... DESC LIMIT` 取最新 N 則、外層反轉為舊→新，
+   一次查詢完成，不需要在 C 端翻轉。
+2. 批次寫入以單一 prepared statement + `sqlite3_reset` 重複綁值，整批包在
+   `BEGIN; ... COMMIT;` 內；任何一步失敗 `ROLLBACK`。
+3. 尚未做效能量測（332 → 33,340 msgs/s 的數據出自 server.md §5.4 的先前實測），
+   待 Writer 接線後以 `chat-bench` 驗證。
