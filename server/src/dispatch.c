@@ -14,6 +14,9 @@
 #define STATUS_ACCOUNT_EXISTS       2U
 #define STATUS_ACCOUNT_BLOCKED      3U
 #define STATUS_ROOM_NAME_EXISTS     4U
+#define STATUS_ROOM_NOT_FOUND       5U
+#define STATUS_ROOM_PASSWORD_REQUIRED 6U
+#define STATUS_ROOM_PASSWORD_WRONG  7U
 #define STATUS_INVALID_INPUT        9U
 #define STATUS_INTERNAL_ERROR       10U
 
@@ -376,6 +379,114 @@ static int handle_room_create(DispatchCtx *ctx, const PacketHeader *hdr,
                          sizeof(resp));
 }
 
+/* --- rooms: join / leave --- */
+
+static int session_in_room(const session_t *s, uint32_t room_id) {
+    for (uint32_t i = 0; i < s->room_count; i++) {
+        if (s->rooms[i] == room_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Connections of THIS Worker currently in the room (docs/dispatch.md 3.10:
+ * a per-Worker view until cross-Worker routing exists). */
+static uint32_t local_member_count(const session_table_t *t, uint32_t room_id) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < t->cap; i++) {
+        const session_t *s = &t->slots[i];
+        if (s->fd >= 0 && session_in_room(s, room_id)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static int decode_u32(const uint8_t *payload, uint32_t payload_len,
+                      uint32_t *cur, uint32_t *out) {
+    if (*cur + 4 > payload_len) {
+        return -1;
+    }
+    *out = ((uint32_t)payload[*cur] << 24) | ((uint32_t)payload[*cur + 1] << 16) |
+           ((uint32_t)payload[*cur + 2] << 8) | payload[*cur + 3];
+    *cur += 4;
+    return 0;
+}
+
+/* docs/dispatch.md 3.10 */
+static int handle_room_join(DispatchCtx *ctx, uint32_t session_index,
+                            const PacketHeader *hdr, const uint8_t *payload,
+                            uint32_t payload_len) {
+    uint32_t cur = 0, room_id;
+    const uint8_t *pass;
+    uint32_t pass_len;
+    if (decode_u32(payload, payload_len, &cur, &room_id) < 0 ||
+        decode_str(payload, payload_len, &cur, &pass, &pass_len) < 0) {
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed room join payload");
+        return DISP_CLOSE;
+    }
+
+    DbRoom room;
+    int rc = db_get_room(ctx->db, room_id, &room);
+    if (rc == DB_ERR_NOT_FOUND) {
+        return send_status(ctx, OP_ROOM_JOIN_RESP, hdr->seq,
+                           STATUS_ROOM_NOT_FOUND);
+    }
+    if (rc != DB_OK) {
+        return send_status(ctx, OP_ROOM_JOIN_RESP, hdr->seq,
+                           STATUS_INTERNAL_ERROR);
+    }
+
+    if (room.is_private) {
+        if (pass_len == 0) {
+            return send_status(ctx, OP_ROOM_JOIN_RESP, hdr->seq,
+                               STATUS_ROOM_PASSWORD_REQUIRED);
+        }
+        char rpass[DB_ROOM_PASSWORD_MAX + 1];
+        if (pass_len > DB_ROOM_PASSWORD_MAX) {
+            return send_status(ctx, OP_ROOM_JOIN_RESP, hdr->seq,
+                               STATUS_ROOM_PASSWORD_WRONG);
+        }
+        memcpy(rpass, pass, pass_len);
+        rpass[pass_len] = '\0';
+        rc = db_verify_room_password(ctx->db, room_id, rpass);
+        if (rc == DB_ERR_BAD_PASSWORD) {
+            return send_status(ctx, OP_ROOM_JOIN_RESP, hdr->seq,
+                               STATUS_ROOM_PASSWORD_WRONG);
+        }
+        if (rc != DB_OK) {
+            return send_status(ctx, OP_ROOM_JOIN_RESP, hdr->seq,
+                               STATUS_INTERNAL_ERROR);
+        }
+    }
+
+    session_t *s = session_get(ctx->sessions, session_index);
+    if (session_join_room(s, room_id) != SESS_OK) {
+        return send_status(ctx, OP_ROOM_JOIN_RESP, hdr->seq,
+                           STATUS_INTERNAL_ERROR);
+    }
+
+    uint32_t members = local_member_count(ctx->sessions, room_id);
+    uint8_t resp[6] = {0, (uint8_t)STATUS_OK,
+                       (uint8_t)(members >> 24), (uint8_t)(members >> 16),
+                       (uint8_t)(members >> 8), (uint8_t)(members & 0xFF)};
+    return send_response(ctx, OP_ROOM_JOIN_RESP, hdr->seq, resp, sizeof(resp));
+}
+
+/* docs/dispatch.md 3.11: silent on success and on "not a member". */
+static int handle_room_leave(DispatchCtx *ctx, uint32_t session_index,
+                             const PacketHeader *hdr, const uint8_t *payload,
+                             uint32_t payload_len) {
+    uint32_t cur = 0, room_id;
+    if (decode_u32(payload, payload_len, &cur, &room_id) < 0) {
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed room leave payload");
+        return DISP_CLOSE;
+    }
+    session_leave_room(session_get(ctx->sessions, session_index), room_id);
+    return DISP_OK;
+}
+
 /* --- entry point --- */
 
 int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
@@ -422,6 +533,12 @@ int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
     }
     if (hdr->opcode == OP_ROOM_CREATE_REQ) {
         return handle_room_create(ctx, hdr, payload, payload_len);
+    }
+    if (hdr->opcode == OP_ROOM_JOIN_REQ) {
+        return handle_room_join(ctx, session_index, hdr, payload, payload_len);
+    }
+    if (hdr->opcode == OP_ROOM_LEAVE) {
+        return handle_room_leave(ctx, session_index, hdr, payload, payload_len);
     }
     if (hdr->opcode == OP_LOGOUT) {
         /* No response (packet.md 4.3). The Worker's connection teardown

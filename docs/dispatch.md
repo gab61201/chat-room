@@ -13,6 +13,7 @@ Worker 收到完整封包後（`net_recv_packet()` 已負責收帧、驗 Magic�
 - `OP_SERVER_INFO_REQ` → 伺服器資訊（見 §3.6）
 - `OP_LOGOUT` → 登出（見 §3.7）
 - `OP_ROOM_LIST_REQ` / `OP_ROOM_CREATE_REQ` → 列房、建房（見 §3.8、§3.9）
+- `OP_ROOM_JOIN_REQ` / `OP_ROOM_LEAVE` → 加入、離開房間（見 §3.10、§3.11）
 - 其餘 OpCode → 错误回應（見 §3.3），不關連線（協定層錯誤除外）
 
 **依賴（皆已就緒）**：`db.h`（accounts）、`shm.h`（封鎖表、total_requests）、
@@ -109,7 +110,7 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 | 情境 | 回應 |
 |---|---|
 | 未登入（session.user_id == 0）且非註冊/登入指令 | `OP_ERROR_RESP(UNAUTHORIZED=2, seq 回顯)`，保留連線 |
-| 已登入但尚未實做（加入/離開房間、訊息、歷史） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
+| 已登入但尚未實做（訊息、歷史） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
 
 ### 3.6 OP_SERVER_INFO_REQ（未登入可呼叫，packet.md §4.2.1）
 
@@ -166,6 +167,31 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 - 建房者**不會自動加入**房間，需另送 `OP_ROOM_JOIN_REQ`（單位 4b）。
 - **已知缺口**：`total_rooms` 只在建房時累加，伺服器重啟後 shm 歸零，與 DB 內
   既有房間數不符。啟動時從 DB 播種是獨立的小單位（4c）。
+
+### 3.10 OP_ROOM_JOIN_REQ（需登入，packet.md §4.4）
+
+- 輸入：`room_id`(u32) ＋ `password`(string)。解碼失敗 → `OP_ERROR_RESP(PROTO_ERR)`
+  + `DISP_CLOSE`。
+- 流程（失敗皆回 `OP_ROOM_JOIN_RESP(status)`，只帶 status，連線保留）：
+  1. `db_get_room()`：`DB_ERR_NOT_FOUND` → `ROOM_NOT_FOUND`(5)；其他錯誤 →
+     `INTERNAL_ERROR`。
+  2. 私人房間：`password` 為空 → `ROOM_PASSWORD_REQUIRED`(6)；
+     `db_verify_room_password()` 回 `DB_ERR_BAD_PASSWORD`（或 `DB_ERR_ARG`，
+     即密碼 > 128 B）→ `ROOM_PASSWORD_WRONG`(7)。公開房間忽略 `password`。
+  3. `session_join_room()`：已是成員為冪等（回成功、不重複）；session 房間清單
+     已滿（`SESS_ERR_FULL`）→ `INTERNAL_ERROR`（packet.md §4.8 無專屬碼，視為
+     資源上限；待協定補碼時改）。
+- 輸出：`OP_ROOM_JOIN_RESP`：`status=OK`(u16) ＋ `member_count`(u32)。
+- **`member_count` 為本 Worker 視角**：數本 Worker session 表中含該房的連線數
+  （含剛加入者，故 ≥ 1）。跨 Worker 的全域成員數需要廣播路由單位（單位 7）
+  才能正確，屆時改由 Master 彙整；此處不假裝精確。
+
+### 3.11 OP_ROOM_LEAVE（需登入，packet.md §4.4）
+
+- 輸入：`room_id`(u32)，payload 不足 4 B → `PROTO_ERR` + `DISP_CLOSE`。
+- 流程：`session_leave_room()`。**無回應封包**（伺服器靜默確認）；本來就不是
+  成員或房間不存在皆靜默忽略，回 `DISP_OK`。
+- 連線關閉時 session 槽位整個重置，房間清單隨之釋放，不需逐房退出。
 
 > 真封包層的協定錯誤（Magic、CRC、未知 OpCode 的帧）由 `net_recv_packet()`
 > 在進 dispatch 之前擋下，呼叫端直接關連線；不经过本模組。
@@ -248,3 +274,12 @@ logout 專屬測試（`test_worker` 目前不穩定，見 8.1 後記）。
 §3.9 全部分支（含 `total_rooms` 累加與重名不累加、關鍵字過濾、PROTO_ERR 關線）。
 與設計落差：無。已知缺口：`member_count` 恆為 0、`total_rooms` 重啟後未從 DB 播種
 （4c）。
+
+### 8.4 加入／離開房間單位（feat/server 4b）
+
+`handle_room_join()` / `handle_room_leave()` 已落地，`tests/test_dispatch.c` 新增
+`test_room_join`、`test_room_join_session_full`、`test_room_leave`、
+`test_room_join_leave_require_login`，覆蓋 §3.10、§3.11 全部分支（含冪等加入、
+私人房密碼 REQUIRED/WRONG、session 房間清單已滿、離開無回應、PROTO_ERR 關線）。
+與設計落差：無。已知缺口：`member_count` 僅為本 Worker 視角（待單位 7）；
+房間清單已滿暫用 `INTERNAL_ERROR`（協定無專屬碼）。

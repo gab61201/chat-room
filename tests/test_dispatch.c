@@ -613,6 +613,149 @@ static void test_room_list(Fixture *f) {
     assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 1);
 }
 
+/* --- dispatch: rooms (join / leave) --- */
+
+static int join_req(Fixture *f, uint16_t seq, uint32_t room_id,
+                    const char *password) {
+    uint8_t payload[200];
+    uint32_t n = 0;
+    payload[n++] = (uint8_t)(room_id >> 24);
+    payload[n++] = (uint8_t)(room_id >> 16);
+    payload[n++] = (uint8_t)(room_id >> 8);
+    payload[n++] = (uint8_t)(room_id & 0xFF);
+    n += put_str(payload + n, password);
+    return send_req(f, OP_ROOM_JOIN_REQ, seq, payload, n);
+}
+
+/* Join and return the status; *members receives member_count on success. */
+static uint16_t join_status(Fixture *f, uint16_t seq, uint32_t room_id,
+                            const char *password, uint32_t *members) {
+    PacketHeader hdr;
+    uint8_t resp[64];
+    assert(join_req(f, seq, room_id, password) == DISP_OK);
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ROOM_JOIN_RESP && hdr.seq == seq);
+    uint16_t st = rd_u16(resp);
+    if (st == 0) {
+        assert(n == 6);
+        *members = rd_u32(resp + 2);
+    } else {
+        assert(n == 2);
+    }
+    return st;
+}
+
+static int leave_req(Fixture *f, uint16_t seq, uint32_t room_id) {
+    uint8_t payload[4] = {(uint8_t)(room_id >> 24), (uint8_t)(room_id >> 16),
+                          (uint8_t)(room_id >> 8), (uint8_t)(room_id & 0xFF)};
+    return send_req(f, OP_ROOM_LEAVE, seq, payload, 4);
+}
+
+static int in_room(Fixture *f, uint32_t room_id) {
+    session_t *s = session_get(&f->sessions, (uint32_t)f->session_index);
+    for (uint32_t i = 0; i < s->room_count; i++) {
+        if (s->rooms[i] == room_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_room_join(Fixture *f) {
+    login_as(f, "carol");
+    uint32_t pub = 0, priv = 0, members = 0;
+    assert(create_room_status(f, 40, "lobby", 0, "", &pub) == 0);
+    assert(create_room_status(f, 41, "vip", 1, "right", &priv) == 0);
+
+    /* another connection of this Worker already in the public room */
+    int other = session_add(&f->sessions, 900, 0);
+    assert(other >= 0);
+    assert(session_join_room(session_get(&f->sessions, (uint32_t)other),
+                             pub) == SESS_OK);
+
+    /* public join: ok, count includes both connections */
+    assert(join_status(f, 42, pub, "", &members) == 0);
+    assert(members == 2);
+    assert(in_room(f, pub));
+
+    /* idempotent: same count, no duplicate entry */
+    assert(join_status(f, 43, pub, "", &members) == 0);
+    assert(members == 2);
+    assert(session_get(&f->sessions, (uint32_t)f->session_index)->room_count
+           == 1);
+
+    /* unknown room */
+    assert(join_status(f, 44, 9999, "", &members) == 5);
+
+    /* private: required / wrong / right */
+    assert(join_status(f, 45, priv, "", &members) == 6);
+    assert(join_status(f, 46, priv, "wrong", &members) == 7);
+    assert(!in_room(f, priv));
+    assert(join_status(f, 47, priv, "right", &members) == 0);
+    assert(members == 1);
+    assert(in_room(f, priv));
+
+    /* truncated payload: PROTO_ERR + close */
+    PacketHeader hdr;
+    uint8_t resp[64];
+    uint8_t bad[3] = {0, 0, 1};
+    assert(send_req(f, OP_ROOM_JOIN_REQ, 48, bad, 3) == DISP_CLOSE);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 1);
+}
+
+static void test_room_join_session_full(Fixture *f) {
+    login_as(f, "dave");
+    uint32_t id = 0, members = 0;
+    char name[16];
+    /* fixture sessions hold at most 4 rooms */
+    for (int i = 0; i < 5; i++) {
+        snprintf(name, sizeof(name), "room%d", i);
+        assert(create_room_status(f, (uint16_t)(50 + i), name, 0, "", &id) == 0);
+        uint16_t st = join_status(f, (uint16_t)(60 + i), id, "", &members);
+        assert(st == (i < 4 ? 0 : 10)); /* 5th: INTERNAL_ERROR */
+    }
+}
+
+static void test_room_leave(Fixture *f) {
+    login_as(f, "erin2");
+    uint32_t pub = 0, members = 0;
+    assert(create_room_status(f, 70, "lobby", 0, "", &pub) == 0);
+    assert(join_status(f, 71, pub, "", &members) == 0);
+    assert(in_room(f, pub));
+
+    /* leave: no response packet, membership gone */
+    assert(leave_req(f, 72, pub) == DISP_OK);
+    assert(!in_room(f, pub));
+
+    /* leaving again / unknown room: silent, still OK */
+    assert(leave_req(f, 73, pub) == DISP_OK);
+    assert(leave_req(f, 74, 9999) == DISP_OK);
+
+    /* no stray response was queued: the next response is the next request's */
+    PacketHeader hdr;
+    uint8_t resp[64];
+    assert(join_status(f, 75, pub, "", &members) == 0);
+    assert(members == 1);
+
+    /* truncated payload: PROTO_ERR + close */
+    uint8_t bad[2] = {0, 1};
+    assert(send_req(f, OP_ROOM_LEAVE, 76, bad, 2) == DISP_CLOSE);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 1);
+}
+
+static void test_room_join_leave_require_login(Fixture *f) {
+    PacketHeader hdr;
+    uint8_t resp[64];
+    assert(join_req(f, 80, 1, "") == DISP_OK);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 2);
+    assert(leave_req(f, 81, 1) == DISP_OK);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 2);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -672,6 +815,22 @@ int main(void) {
 
     fixture_setup(&f);
     test_room_list(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_room_join(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_room_join_session_full(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_room_leave(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_room_join_leave_require_login(&f);
     fixture_teardown(&f);
 
     printf("test_dispatch: all tests passed\n");
