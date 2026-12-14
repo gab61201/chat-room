@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "master.h"
+#include "db.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -176,6 +177,41 @@ static void test_shm_region_lifecycle(void) {
     /* Shutdown must unlink the name so a fresh server can start. */
     shm_global_t *after = NULL;
     assert(shm_attach(MASTER_SHM_NAME, &after) != SHM_OK);
+}
+
+/* --- startup seeding: total_rooms comes from the DB (docs/server.md 2.1) --- */
+
+static void rm_chat_db(void) {
+    unlink(MASTER_DB_PATH);
+    unlink(MASTER_DB_PATH "-wal");
+    unlink(MASTER_DB_PATH "-shm");
+}
+
+static void test_total_rooms_seeded_from_db(void) {
+    shm_destroy(MASTER_SHM_NAME);
+    rm_chat_db();
+
+    /* a previous server run left two rooms behind */
+    Db *db = NULL;
+    uint32_t id = 0;
+    assert(db_open(MASTER_DB_PATH, &db) == DB_OK);
+    assert(db_init_schema(db) == DB_OK);
+    assert(db_create_room(db, "lobby", 0, NULL, &id) == DB_OK);
+    assert(db_create_room(db, "vip", 1, "pw", &id) == DB_OK);
+    db_close(db);
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, 1, 100, &m) == 0);
+    assert(m.shm->total_rooms == 2);
+
+    /* a Worker-side mapping sees the seeded value too */
+    shm_global_t *ext = NULL;
+    assert(shm_attach(MASTER_SHM_NAME, &ext) == SHM_OK);
+    assert(ext->total_rooms == 2);
+    shm_detach(ext);
+
+    master_stop(&m);
+    rm_chat_db();
 }
 
 /* --- slice 5: master_start forks n_workers children; master_stop reaps them --- */
@@ -398,11 +434,13 @@ int main(void) {
     /* Clear stale shm left by a previously crashed run (master_start
      * refuses to start while the name exists, by design). */
     shm_destroy(MASTER_SHM_NAME);
+    rm_chat_db(); /* rooms from an earlier run would skew total_rooms */
 
     test_start_allows_connect();
     test_connection_is_accepted_and_closed();
     test_sigint_shuts_down_and_releases_fds();
     test_shm_region_lifecycle();
+    test_total_rooms_seeded_from_db();
     test_fork_workers_and_reap_on_stop();
     test_zero_workers_means_sysconf_count();
     test_stop_reaps_dead_worker();

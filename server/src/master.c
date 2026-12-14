@@ -110,6 +110,26 @@ int master_start(const char *host, uint16_t port, int n_workers,
         return shm_rc;
     }
 
+    /* Seed total_rooms from the DB (docs/server.md §2.1 startup seeding).
+     * The connection lives only for this block: the Master holds no DB at
+     * runtime, and a sqlite connection must not cross fork(). */
+    {
+        Db *sdb = NULL;
+        uint32_t rooms = 0;
+        if (db_open(MASTER_DB_PATH, &sdb) != DB_OK) {
+            master_stop(out);
+            return -EIO;
+        }
+        if (db_init_schema(sdb) != DB_OK ||
+            db_count_rooms(sdb, &rooms) != DB_OK) {
+            db_close(sdb);
+            master_stop(out);
+            return -EIO;
+        }
+        db_close(sdb);
+        out->shm->total_rooms = rooms; /* no other process exists yet */
+    }
+
     /* Block SIGINT/SIGTERM so they surface on signal_fd instead of killing
      * the process; threads created afterwards inherit this mask. */
     sigset_t mask;

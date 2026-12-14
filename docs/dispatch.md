@@ -165,8 +165,8 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
   - `DB_ERR_EXISTS` → `status=ROOM_NAME_EXISTS`（4），`total_rooms` 不變。
   - `DB_ERR_ARG` → `status=INVALID_INPUT`；其他 → `status=INTERNAL_ERROR`。
 - 建房者**不會自動加入**房間，需另送 `OP_ROOM_JOIN_REQ`（單位 4b）。
-- **已知缺口**：`total_rooms` 只在建房時累加，伺服器重啟後 shm 歸零，與 DB 內
-  既有房間數不符。啟動時從 DB 播種是獨立的小單位（4c）。
+- `total_rooms` 只在建房時累加；伺服器重啟後的初值由 `master_start()` 啟動播種
+  （server.md §2.1，4c 已補上），不在 dispatch 內處理。
 
 ### 3.10 OP_ROOM_JOIN_REQ（需登入，packet.md §4.4）
 

@@ -43,6 +43,14 @@ client ──TCP──> Master.accept() ──SCM_RIGHTS(fd)──> Worker_i
 4. `fork()` 出 N 個 Worker 與 1 個 Writer；子行程關掉不屬於自己的 fd。
 5. 進入 Master 的 `epoll` 迴圈，只監看 `listen_fd`、N 個 UDS、signal fd。
 
+**啟動播種（feat/server 4c）**：`master_start()` 在 `shm_create` 之後、fork Worker
+**之前**，短暫開一條 DB 連線（`MASTER_DB_PATH`），`db_init_schema` 後以
+`db_count_rooms` 取得既有房間數寫入 `shm->total_rooms`，隨即關閉。這是「Master
+不碰 SQLite」的**唯一例外**：只發生在啟動、尚無任何連線與 Worker 時，且連線在
+fork 前已關閉（SQLite 連線不可跨 fork 持有），Master 執行期仍不持有 DB。播種
+失敗（DB 開不了）讓 `master_start` 回 `-EIO`，因為 Worker 也會因同一原因無法
+啟動。伺服器重啟後 `OP_SERVER_INFO_RESP.total_rooms` 因此與 DB 一致。
+
 **實做狀態**：`server/src/master.c` 已提供 `master_start()` / `master_pick_worker()` /
 `master_run()` / `master_stop()`（`tests/test_master.c`）：listen socket、`signalfd(SIGINT|SIGTERM)` +
 epoll 迴圈、收 signal 後 graceful shutdown（退場前 drain signalfd：Linux 在 close 時會把未讀

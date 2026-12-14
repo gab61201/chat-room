@@ -467,3 +467,22 @@ int db_verify_room_password(Db *db, uint32_t room_id, const char *password) {
     sqlite3_finalize(stmt);
     return result;
 }
+
+int db_count_rooms(Db *db, uint32_t *out_count) {
+    if (db == NULL || db->h == NULL || out_count == NULL) {
+        return DB_ERR_ARG;
+    }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db->h, "SELECT COUNT(*) FROM rooms;", -1, &stmt,
+                           NULL) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return DB_ERR_IO;
+    }
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return DB_ERR_IO;
+    }
+    *out_count = (uint32_t)sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    return DB_OK;
+}

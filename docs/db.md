@@ -199,6 +199,10 @@ int db_get_room(Db *db, uint32_t room_id, DbRoom *out);
 int db_list_rooms(Db *db, const char *keyword, DbRoom *out, size_t cap,
                   size_t *out_count);
 
+/* 房間總數（供啟動時播種 shm total_rooms，docs/server.md §2.1）。成功回
+ * DB_OK，*out_count 帶回筆數；NULL 參數回 DB_ERR_ARG；sqlite 錯誤回 DB_ERR_IO。 */
+int db_count_rooms(Db *db, uint32_t *out_count);
+
 /* 驗證加入密碼。公開房間一律回 DB_OK（忽略 password）。私人房間：password
  * 為 NULL / "" 或不符回 DB_ERR_BAD_PASSWORD；符合回 DB_OK。房間不存在回
  * DB_ERR_NOT_FOUND；password > 128 B 回 DB_ERR_ARG。「未提供密碼」與「密碼錯」
@@ -226,6 +230,7 @@ int db_verify_room_password(Db *db, uint32_t room_id, const char *password);
    `%` 不當萬用字元；cap 截斷；私人房間在列。
 6. `db_verify_room_password`：公開房任何密碼 OK；私人房正確 OK、錯誤 /
    空 / NULL 回 BAD_PASSWORD；不存在回 NOT_FOUND。
+7. `db_count_rooms`：空表 0；建房後遞增（重名失敗不增）；NULL 參數回 DB_ERR_ARG。
 
 ### 8.5 實做狀態
 
@@ -239,3 +244,10 @@ int db_verify_room_password(Db *db, uint32_t room_id, const char *password);
 3. `db_verify_room_password` 對公開房間仍先查房（不存在回 NOT_FOUND），
    不是無條件 OK。
 4. 尚未接進 dispatch / 啟動流程（單位 4：`total_rooms` 同步與 `OP_ROOM_*`）。
+
+### 8.6 房間計數與啟動播種（feat/server 4c）
+
+新增 `db_count_rooms()`（`SELECT COUNT(*) FROM rooms`），`tests/test_db.c` 新增
+`t_room_count`。`master_start()` 於 fork 前以它播種 shm `total_rooms`（見
+server.md §2.1），`tests/test_master.c` 新增 `test_total_rooms_seeded_from_db`
+（預建 2 房 → `master_start` 後 Master 與獨立 attach 的映射皆為 2）。

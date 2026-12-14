@@ -105,6 +105,11 @@ int db_get_room(Db *db, uint32_t room_id, DbRoom *out);
 int db_list_rooms(Db *db, const char *keyword, DbRoom *out, size_t cap,
                   size_t *out_count);
 
+/* Number of rooms (used to seed shm total_rooms at startup). Returns
+ * DB_OK with *out_count; NULL arguments DB_ERR_ARG; sqlite errors
+ * DB_ERR_IO. */
+int db_count_rooms(Db *db, uint32_t *out_count);
+
 /* Check a join password. Public room: always DB_OK. Private room: NULL,
  * "" or a wrong password returns DB_ERR_BAD_PASSWORD. Unknown room
  * returns DB_ERR_NOT_FOUND; password longer than DB_ROOM_PASSWORD_MAX

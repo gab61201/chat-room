@@ -354,7 +354,24 @@ static int t_room_verify_password(Db *db) {
     return 0;
 }
 
+static int t_room_count(Db *db) {
+    uint32_t n = 99, id = 0;
+    assert(db_count_rooms(db, &n) == DB_OK);
+    assert(n == 0);
+    assert(db_create_room(db, "a", 0, NULL, &id) == DB_OK);
+    assert(db_create_room(db, "b", 1, "pw", &id) == DB_OK);
+    assert(db_count_rooms(db, &n) == DB_OK && n == 2);
+    /* a failed (duplicate) create does not count */
+    assert(db_create_room(db, "a", 0, NULL, &id) == DB_ERR_EXISTS);
+    assert(db_count_rooms(db, &n) == DB_OK && n == 2);
+
+    assert(db_count_rooms(NULL, &n) == DB_ERR_ARG);
+    assert(db_count_rooms(db, NULL) == DB_ERR_ARG);
+    return 0;
+}
+
 static void test_rooms(void) {
+    with_db(t_room_count);
     with_db(t_room_create);
     with_db(t_room_password_not_plaintext);
     with_db(t_room_get);
