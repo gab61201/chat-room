@@ -3,6 +3,13 @@ CFLAGS  := -std=c11 -Wall -Wextra -Werror -O2 -Icommon/include
 LDFLAGS :=
 
 BUILD_DIR := build
+
+# Header dependency tracking: every object also writes a .d file listing the
+# headers it included, and the include at the bottom feeds them back to make.
+# Without it, editing a struct in a header (e.g. DispatchCtx, embedded in
+# Worker) leaves stale objects whose field offsets disagree with freshly
+# compiled tests.
+DEPFLAGS := -MMD -MP
 LIB_NAME  := $(BUILD_DIR)/libchatnet.a
 THIRD_PARTY_DIR := third_party/sqlite
 # Vendored amalgamation: build it without -Wall -Wextra -Werror.
@@ -29,13 +36,13 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 $(BUILD_DIR)/common_%.o: common/src/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(LIB_NAME): $(COMMON_OBJS)
 	ar rcs $@ $^
 
 $(BUILD_DIR)/server_%.o: server/src/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Iserver/include -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Iserver/include -c $< -o $@
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
@@ -57,7 +64,7 @@ $(BUILD_DIR)/third_party_sqlite.o: $(THIRD_PARTY_DIR)/sqlite3.c | $(BUILD_DIR)
 	$(CC) $(TP_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/server_db.o: server/src/db.c $(THIRD_PARTY_DIR)/sqlite3.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) -c $< -o $@
 
 $(BUILD_DIR)/test_db: tests/test_db.c $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LDFLAGS) -lcrypt -lm -ldl -o $@
@@ -94,3 +101,5 @@ test: $(TEST_BINS)
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+-include $(wildcard $(BUILD_DIR)/*.d)
