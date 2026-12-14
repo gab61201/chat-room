@@ -12,6 +12,7 @@ Worker 收到完整封包後（`net_recv_packet()` 已負責收帧、驗 Magic�
 - `OP_LOGIN_REQ` → 登入（含 shm 封鎖表連動）
 - `OP_SERVER_INFO_REQ` → 伺服器資訊（見 §3.6）
 - `OP_LOGOUT` → 登出（見 §3.7）
+- `OP_ROOM_LIST_REQ` / `OP_ROOM_CREATE_REQ` → 列房、建房（見 §3.8、§3.9）
 - 其餘 OpCode → 错误回應（見 §3.3），不關連線（協定層錯誤除外）
 
 **依賴（皆已就緒）**：`db.h`（accounts）、`shm.h`（封鎖表、total_requests）、
@@ -108,7 +109,7 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 | 情境 | 回應 |
 |---|---|
 | 未登入（session.user_id == 0）且非註冊/登入指令 | `OP_ERROR_RESP(UNAUTHORIZED=2, seq 回顯)`，保留連線 |
-| 已登入但本單位未實做（房間、訊息、歷史、logout、server_info、PONG） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
+| 已登入但尚未實做（加入/離開房間、訊息、歷史） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
 
 ### 3.6 OP_SERVER_INFO_REQ（未登入可呼叫，packet.md §4.2.1）
 
@@ -134,6 +135,37 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 - 因此 `DispResult.DISP_CLOSE` 的語意擴充為「呼叫端應關閉連線」，
   不再保證已送出 `OP_ERROR_RESP`（見 dispatch.h 註解）。
 - 無失敗分支。
+
+### 3.8 OP_ROOM_LIST_REQ（需登入，packet.md §4.4）
+
+- 輸入：`keyword`（string）。解碼失敗（含 payload 為空、長度超出）→
+  `OP_ERROR_RESP(PROTO_ERR)` + `DISP_CLOSE`。`keyword` > 64 B →
+  `OP_ROOM_LIST_RESP(status=INVALID_INPUT)`，連線保留。
+- 流程：`db_list_rooms(keyword, cap = DISP_ROOM_LIST_MAX)`。
+- 輸出：`OP_ROOM_LIST_RESP`，回顯 seq：`status`(u16) ＋ `room_count`(u32) ＋
+  每房 `room_id`(u32)、`name`(string)、`member_count`(u32)、`is_private`(u8)。
+  DB 錯誤 → 只帶 `status=INTERNAL_ERROR`（client 在 status ≠ 0 時不再讀後續欄位）。
+- `DISP_ROOM_LIST_MAX = 200`：每房最多 4+2+64+4+1 = 75 B，200 房約 15 KB，
+  遠低於 64 KB 上限（packet.md §4.1）。超過時依 id 遞增截斷，使用者可用
+  `keyword` 縮小範圍。
+- **`member_count` 目前恆為 0**：成員數是連線期暫態，等房間成員單位
+  （4b 之後的跨 Worker 成員統計）補上。
+
+### 3.9 OP_ROOM_CREATE_REQ（需登入，packet.md §4.4）
+
+- 輸入：`name`(string) ＋ `is_private`(u8) ＋ `password`(string)。解碼失敗 →
+  `OP_ERROR_RESP(PROTO_ERR)` + `DISP_CLOSE`。
+- 內容檢查（失敗回 `OP_ROOM_CREATE_RESP(status=INVALID_INPUT)`，連線保留）：
+  `name` 空或 > 64 B；`is_private` 不是 0/1；`password` > 128 B；
+  `is_private = 1` 且 `password` 為空。公開房間帶非空密碼時**忽略密碼**
+  （寬鬆接收，db 層已定義）。
+- 流程：`db_create_room()`：
+  - `DB_OK` → `status=OK` ＋ `room_id`(u32)；並在 shm 鎖內 `total_rooms += 1`。
+  - `DB_ERR_EXISTS` → `status=ROOM_NAME_EXISTS`（4），`total_rooms` 不變。
+  - `DB_ERR_ARG` → `status=INVALID_INPUT`；其他 → `status=INTERNAL_ERROR`。
+- 建房者**不會自動加入**房間，需另送 `OP_ROOM_JOIN_REQ`（單位 4b）。
+- **已知缺口**：`total_rooms` 只在建房時累加，伺服器重啟後 shm 歸零，與 DB 內
+  既有房間數不符。啟動時從 DB 播種是獨立的小單位（4c）。
 
 > 真封包層的協定錯誤（Magic、CRC、未知 OpCode 的帧）由 `net_recv_packet()`
 > 在進 dispatch 之前擋下，呼叫端直接關連線；不经过本模組。
@@ -208,3 +240,11 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 `dispatch.h` 的 `DISP_CLOSE` 註解同步更新。與設計無落差。`online_users` 減 1
 與 Worker 端整合由既有 `worker_close_client()` 負責，尚未新增 Worker 層
 logout 專屬測試（`test_worker` 目前不穩定，見 8.1 後記）。
+
+### 8.3 房間列表與建房單位（feat/server 4a）
+
+`handle_room_list()` / `handle_room_create()` 已落地，`tests/test_dispatch.c`
+新增 `test_room_requires_login`、`test_room_create`、`test_room_list`，覆蓋 §3.8、
+§3.9 全部分支（含 `total_rooms` 累加與重名不累加、關鍵字過濾、PROTO_ERR 關線）。
+與設計落差：無。已知缺口：`member_count` 恆為 0、`total_rooms` 重啟後未從 DB 播種
+（4c）。

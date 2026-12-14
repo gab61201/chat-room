@@ -13,6 +13,7 @@
 #define STATUS_INVALID_CREDENTIALS  1U
 #define STATUS_ACCOUNT_EXISTS       2U
 #define STATUS_ACCOUNT_BLOCKED      3U
+#define STATUS_ROOM_NAME_EXISTS     4U
 #define STATUS_INVALID_INPUT        9U
 #define STATUS_INTERNAL_ERROR       10U
 
@@ -20,6 +21,9 @@
 #define PERR_PROTO_ERR    1U
 #define PERR_UNAUTHORIZED 2U
 #define PERR_INTERNAL     5U
+
+/* Max rooms in one OP_ROOM_LIST_RESP (docs/dispatch.md 3.8). */
+#define DISP_ROOM_LIST_MAX 200U
 
 /* --- small helpers --- */
 
@@ -254,6 +258,124 @@ static int handle_server_info(DispatchCtx *ctx, const PacketHeader *hdr) {
                          sizeof(resp));
 }
 
+/* --- rooms: list / create --- */
+
+static int send_status(DispatchCtx *ctx, uint16_t opcode, uint16_t seq,
+                       uint16_t status) {
+    uint8_t st[2] = {(uint8_t)(status >> 8), (uint8_t)(status & 0xFF)};
+    return send_response(ctx, opcode, seq, st, 2);
+}
+
+/* docs/dispatch.md 3.8 */
+static int handle_room_list(DispatchCtx *ctx, const PacketHeader *hdr,
+                            const uint8_t *payload, uint32_t payload_len) {
+    uint32_t cur = 0;
+    const uint8_t *kw;
+    uint32_t kw_len;
+    if (decode_str(payload, payload_len, &cur, &kw, &kw_len) < 0) {
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed room list payload");
+        return DISP_CLOSE;
+    }
+    if (kw_len > DB_ROOM_NAME_MAX) {
+        return send_status(ctx, OP_ROOM_LIST_RESP, hdr->seq,
+                           STATUS_INVALID_INPUT);
+    }
+    char keyword[DB_ROOM_NAME_MAX + 1];
+    memcpy(keyword, kw, kw_len);
+    keyword[kw_len] = '\0';
+
+    DbRoom rooms[DISP_ROOM_LIST_MAX];
+    size_t count = 0;
+    if (db_list_rooms(ctx->db, keyword, rooms, DISP_ROOM_LIST_MAX,
+                      &count) != DB_OK) {
+        return send_status(ctx, OP_ROOM_LIST_RESP, hdr->seq,
+                           STATUS_INTERNAL_ERROR);
+    }
+
+    /* status + room_count + count * (id + name + member_count + private) */
+    static uint8_t resp[2 + 4 + DISP_ROOM_LIST_MAX * (4 + 2 + DB_ROOM_NAME_MAX +
+                                                       4 + 1)];
+    uint32_t n = 0;
+    resp[n++] = 0;
+    resp[n++] = (uint8_t)STATUS_OK;
+    for (int i = 0; i < 4; i++) {
+        resp[n++] = (uint8_t)((uint32_t)count >> (24 - 8 * i));
+    }
+    for (size_t r = 0; r < count; r++) {
+        uint32_t id = rooms[r].id;
+        size_t nlen = strlen(rooms[r].name);
+        for (int i = 0; i < 4; i++) {
+            resp[n++] = (uint8_t)(id >> (24 - 8 * i));
+        }
+        resp[n++] = (uint8_t)(nlen >> 8);
+        resp[n++] = (uint8_t)(nlen & 0xFF);
+        memcpy(resp + n, rooms[r].name, nlen);
+        n += (uint32_t)nlen;
+        /* member_count: always 0 until the membership unit */
+        resp[n++] = 0; resp[n++] = 0; resp[n++] = 0; resp[n++] = 0;
+        resp[n++] = rooms[r].is_private;
+    }
+    return send_response(ctx, OP_ROOM_LIST_RESP, hdr->seq, resp, n);
+}
+
+/* docs/dispatch.md 3.9 */
+static int handle_room_create(DispatchCtx *ctx, const PacketHeader *hdr,
+                              const uint8_t *payload, uint32_t payload_len) {
+    uint32_t cur = 0;
+    const uint8_t *name;
+    const uint8_t *pass;
+    uint32_t name_len, pass_len;
+    uint8_t is_private;
+
+    if (decode_str(payload, payload_len, &cur, &name, &name_len) < 0 ||
+        cur + 1 > payload_len) {
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed room create payload");
+        return DISP_CLOSE;
+    }
+    is_private = payload[cur++];
+    if (decode_str(payload, payload_len, &cur, &pass, &pass_len) < 0) {
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed room create payload");
+        return DISP_CLOSE;
+    }
+
+    if (name_len == 0 || name_len > DB_ROOM_NAME_MAX || is_private > 1 ||
+        pass_len > DB_ROOM_PASSWORD_MAX || (is_private && pass_len == 0)) {
+        return send_status(ctx, OP_ROOM_CREATE_RESP, hdr->seq,
+                           STATUS_INVALID_INPUT);
+    }
+    char rname[DB_ROOM_NAME_MAX + 1];
+    char rpass[DB_ROOM_PASSWORD_MAX + 1];
+    memcpy(rname, name, name_len);
+    rname[name_len] = '\0';
+    memcpy(rpass, pass, pass_len);
+    rpass[pass_len] = '\0';
+
+    uint32_t room_id = 0;
+    int rc = db_create_room(ctx->db, rname, is_private, rpass, &room_id);
+    if (rc == DB_ERR_EXISTS) {
+        return send_status(ctx, OP_ROOM_CREATE_RESP, hdr->seq,
+                           STATUS_ROOM_NAME_EXISTS);
+    }
+    if (rc == DB_ERR_ARG) {
+        return send_status(ctx, OP_ROOM_CREATE_RESP, hdr->seq,
+                           STATUS_INVALID_INPUT);
+    }
+    if (rc != DB_OK) {
+        return send_status(ctx, OP_ROOM_CREATE_RESP, hdr->seq,
+                           STATUS_INTERNAL_ERROR);
+    }
+
+    pthread_mutex_lock(&ctx->shm->lock);
+    ctx->shm->total_rooms++;
+    pthread_mutex_unlock(&ctx->shm->lock);
+
+    uint8_t resp[6] = {0, (uint8_t)STATUS_OK,
+                       (uint8_t)(room_id >> 24), (uint8_t)(room_id >> 16),
+                       (uint8_t)(room_id >> 8), (uint8_t)(room_id & 0xFF)};
+    return send_response(ctx, OP_ROOM_CREATE_RESP, hdr->seq, resp,
+                         sizeof(resp));
+}
+
 /* --- entry point --- */
 
 int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
@@ -294,6 +416,12 @@ int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
     if (s == NULL || s->user_id == 0) {
         return send_error(ctx, hdr->seq, PERR_UNAUTHORIZED,
                           "login required");
+    }
+    if (hdr->opcode == OP_ROOM_LIST_REQ) {
+        return handle_room_list(ctx, hdr, payload, payload_len);
+    }
+    if (hdr->opcode == OP_ROOM_CREATE_REQ) {
+        return handle_room_create(ctx, hdr, payload, payload_len);
     }
     if (hdr->opcode == OP_LOGOUT) {
         /* No response (packet.md 4.3). The Worker's connection teardown

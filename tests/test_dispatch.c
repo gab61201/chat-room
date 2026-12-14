@@ -436,6 +436,183 @@ static void test_logout(Fixture *f) {
     assert(f->shm->online_users == 1);
 }
 
+/* --- dispatch: rooms (list / create) --- */
+
+static void login_as(Fixture *f, const char *account) {
+    uint8_t payload[512];
+    uint32_t n = 0;
+    PacketHeader hdr;
+    uint8_t resp[256];
+    n += put_str(payload + n, account);
+    n += put_str(payload + n, "pw");
+    n += put_str(payload + n, account);
+    send_req(f, OP_REGISTER_REQ, 1, payload, n);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 0);
+    login_with(f, account, "pw", 2, &hdr, resp, sizeof(resp));
+    assert(rd_u16(resp) == 0);
+}
+
+/* Send OP_ROOM_CREATE_REQ and return the dispatch result; the response is
+ * left for the caller to read. */
+static int create_room_req(Fixture *f, uint16_t seq, const char *name,
+                           uint8_t is_private, const char *password) {
+    uint8_t payload[512];
+    uint32_t n = 0;
+    n += put_str(payload + n, name);
+    payload[n++] = is_private;
+    n += put_str(payload + n, password);
+    return send_req(f, OP_ROOM_CREATE_REQ, seq, payload, n);
+}
+
+static uint16_t create_room_status(Fixture *f, uint16_t seq, const char *name,
+                                   uint8_t is_private, const char *password,
+                                   uint32_t *room_id) {
+    PacketHeader hdr;
+    uint8_t resp[64];
+    assert(create_room_req(f, seq, name, is_private, password) == DISP_OK);
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n >= 2);
+    assert(hdr.opcode == OP_ROOM_CREATE_RESP);
+    assert(hdr.seq == seq);
+    uint16_t st = rd_u16(resp);
+    if (st == 0) {
+        assert(n == 6);
+        *room_id = rd_u32(resp + 2);
+    } else {
+        assert(n == 2);
+    }
+    return st;
+}
+
+static void test_room_requires_login(Fixture *f) {
+    PacketHeader hdr;
+    uint8_t resp[64];
+    assert(create_room_req(f, 1, "lobby", 0, "") == DISP_OK);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 2);
+
+    uint8_t kw[2] = {0, 0};
+    assert(send_req(f, OP_ROOM_LIST_REQ, 2, kw, 2) == DISP_OK);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 2);
+    assert(f->shm->total_rooms == 0);
+}
+
+static void test_room_create(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t id = 0;
+
+    assert(create_room_status(f, 10, "lobby", 0, "", &id) == 0);
+    assert(id == 1);
+    assert(f->shm->total_rooms == 1);
+
+    /* duplicate name: ROOM_NAME_EXISTS, counter unchanged */
+    assert(create_room_status(f, 11, "lobby", 0, "", &id) == 4);
+    assert(f->shm->total_rooms == 1);
+
+    /* private room with a password; public room's password is ignored */
+    assert(create_room_status(f, 12, "vip", 1, "pw", &id) == 0);
+    assert(id == 2);
+    assert(create_room_status(f, 13, "open", 0, "ignored", &id) == 0);
+    assert(f->shm->total_rooms == 3);
+
+    /* INVALID_INPUT: private without password, empty name, bad flag */
+    assert(create_room_status(f, 14, "vip2", 1, "", &id) == 9);
+    assert(create_room_status(f, 15, "", 0, "", &id) == 9);
+    assert(create_room_status(f, 16, "weird", 2, "", &id) == 9);
+    char big[66];
+    memset(big, 'n', 65); big[65] = '\0';
+    assert(create_room_status(f, 17, big, 0, "", &id) == 9);
+    assert(f->shm->total_rooms == 3);
+
+    /* truncated payload: PROTO_ERR + close */
+    uint8_t bad[4] = {0x00, 0x14, 'a', 'b'};
+    PacketHeader hdr;
+    uint8_t resp[64];
+    assert(send_req(f, OP_ROOM_CREATE_REQ, 18, bad, 4) == DISP_CLOSE);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && hdr.seq == 18);
+    assert(rd_u16(resp) == 1);
+}
+
+/* Parse a room-list response; fills names[i] / privs[i], returns count. */
+static uint32_t read_room_list(Fixture *f, uint16_t seq, char names[][65],
+                               uint8_t *privs, uint32_t max) {
+    PacketHeader hdr;
+    static uint8_t resp[PROTO_MAX_PAYLOAD];
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n >= 2);
+    assert(hdr.opcode == OP_ROOM_LIST_RESP && hdr.seq == seq);
+    assert(rd_u16(resp) == 0);
+    uint32_t count = rd_u32(resp + 2);
+    uint32_t cur = 6;
+    assert(count <= max);
+    for (uint32_t i = 0; i < count; i++) {
+        assert(rd_u32(resp + cur) >= 1); /* room_id */
+        cur += 4;
+        uint16_t len = rd_u16(resp + cur);
+        cur += 2;
+        assert(len <= 64);
+        memcpy(names[i], resp + cur, len);
+        names[i][len] = '\0';
+        cur += len;
+        assert(rd_u32(resp + cur) == 0);     /* member_count (4a: 0) */
+        cur += 4;
+        privs[i] = resp[cur++];
+    }
+    assert(cur == (uint32_t)n);
+    return count;
+}
+
+static void test_room_list(Fixture *f) {
+    login_as(f, "bob");
+    uint32_t id = 0;
+    assert(create_room_status(f, 20, "lobby", 0, "", &id) == 0);
+    assert(create_room_status(f, 21, "vip", 1, "pw", &id) == 0);
+    assert(create_room_status(f, 22, "music", 0, "", &id) == 0);
+
+    char names[8][65];
+    uint8_t privs[8];
+    uint8_t payload[80];
+    uint32_t n;
+
+    /* empty keyword: everything, private flagged */
+    n = put_str(payload, "");
+    assert(send_req(f, OP_ROOM_LIST_REQ, 30, payload, n) == DISP_OK);
+    assert(read_room_list(f, 30, names, privs, 8) == 3);
+    assert(strcmp(names[0], "lobby") == 0 && privs[0] == 0);
+    assert(strcmp(names[1], "vip") == 0 && privs[1] == 1);
+    assert(strcmp(names[2], "music") == 0 && privs[2] == 0);
+
+    /* keyword filter */
+    n = put_str(payload, "us");
+    assert(send_req(f, OP_ROOM_LIST_REQ, 31, payload, n) == DISP_OK);
+    assert(read_room_list(f, 31, names, privs, 8) == 1);
+    assert(strcmp(names[0], "music") == 0);
+
+    /* no match: OK with zero rooms */
+    n = put_str(payload, "zzz");
+    assert(send_req(f, OP_ROOM_LIST_REQ, 32, payload, n) == DISP_OK);
+    PacketHeader hdr;
+    uint8_t resp[64];
+    assert(net_recv_packet(f->cli, &hdr, resp, sizeof(resp)) == 6);
+    assert(rd_u16(resp) == 0 && rd_u32(resp + 2) == 0);
+
+    /* keyword too long: INVALID_INPUT, connection kept */
+    char big[66];
+    memset(big, 'k', 65); big[65] = '\0';
+    n = put_str(payload, big);
+    assert(send_req(f, OP_ROOM_LIST_REQ, 33, payload, n) == DISP_OK);
+    assert(net_recv_packet(f->cli, &hdr, resp, sizeof(resp)) == 2);
+    assert(hdr.opcode == OP_ROOM_LIST_RESP && rd_u16(resp) == 9);
+
+    /* missing keyword field: PROTO_ERR + close */
+    assert(send_req(f, OP_ROOM_LIST_REQ, 34, NULL, 0) == DISP_CLOSE);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 1);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -483,6 +660,18 @@ int main(void) {
 
     fixture_setup(&f);
     test_logout(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_room_requires_login(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_room_create(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_room_list(&f);
     fixture_teardown(&f);
 
     printf("test_dispatch: all tests passed\n");
