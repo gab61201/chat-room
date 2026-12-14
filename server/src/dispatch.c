@@ -17,6 +17,7 @@
 #define STATUS_ROOM_NOT_FOUND       5U
 #define STATUS_ROOM_PASSWORD_REQUIRED 6U
 #define STATUS_ROOM_PASSWORD_WRONG  7U
+#define STATUS_NOT_ROOM_MEMBER      8U
 #define STATUS_INVALID_INPUT        9U
 #define STATUS_INTERNAL_ERROR       10U
 
@@ -27,6 +28,9 @@
 
 /* Max rooms in one OP_ROOM_LIST_RESP (docs/dispatch.md 3.8). */
 #define DISP_ROOM_LIST_MAX 200U
+
+/* Max OP_MSG_SEND content bytes (packet.md §4.5). */
+#define DISP_MSG_CONTENT_MAX 4096U
 
 /* --- small helpers --- */
 
@@ -487,6 +491,77 @@ static int handle_room_leave(DispatchCtx *ctx, uint32_t session_index,
     return DISP_OK;
 }
 
+/* --- messages --- */
+
+static uint64_t realtime_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+}
+
+/* docs/dispatch.md 3.12 */
+static int handle_msg_send(DispatchCtx *ctx, uint32_t session_index,
+                           const PacketHeader *hdr, const uint8_t *payload,
+                           uint32_t payload_len) {
+    uint32_t cur = 0, room_id;
+    const uint8_t *content;
+    uint32_t content_len;
+    if (decode_u32(payload, payload_len, &cur, &room_id) < 0 ||
+        decode_str(payload, payload_len, &cur, &content, &content_len) < 0) {
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed message payload");
+        return DISP_CLOSE;
+    }
+    if (content_len == 0 || content_len > DISP_MSG_CONTENT_MAX) {
+        return send_status(ctx, OP_MSG_ACK, hdr->seq, STATUS_INVALID_INPUT);
+    }
+    session_t *sender = session_get(ctx->sessions, session_index);
+    if (!session_in_room(sender, room_id)) {
+        return send_status(ctx, OP_MSG_ACK, hdr->seq, STATUS_NOT_ROOM_MEMBER);
+    }
+
+    char name[DB_USERNAME_MAX + 1];
+    if (db_get_username(ctx->db, sender->user_id, name, sizeof(name)) !=
+        DB_OK) {
+        return send_status(ctx, OP_MSG_ACK, hdr->seq, STATUS_INTERNAL_ERROR);
+    }
+    size_t nlen = strlen(name);
+    uint64_t ts = realtime_ms();
+
+    /* OP_MSG_PUSH payload: room_id, sender_name, server_ts_ms, content. */
+    static uint8_t push[4 + 2 + DB_USERNAME_MAX + 8 + 2 + DISP_MSG_CONTENT_MAX];
+    uint32_t n = 0;
+    for (int i = 0; i < 4; i++) {
+        push[n++] = (uint8_t)(room_id >> (24 - 8 * i));
+    }
+    push[n++] = (uint8_t)(nlen >> 8);
+    push[n++] = (uint8_t)(nlen & 0xFF);
+    memcpy(push + n, name, nlen);
+    n += (uint32_t)nlen;
+    for (int i = 0; i < 8; i++) {
+        push[n++] = (uint8_t)(ts >> (56 - 8 * i));
+    }
+    push[n++] = (uint8_t)(content_len >> 8);
+    push[n++] = (uint8_t)(content_len & 0xFF);
+    memcpy(push + n, content, content_len);
+    n += content_len;
+
+    /* Best-effort delivery to every OTHER connection of this Worker in the
+     * room; a failing peer is skipped (its own epoll event closes it). */
+    for (uint32_t i = 0; i < ctx->sessions->cap; i++) {
+        const session_t *peer = &ctx->sessions->slots[i];
+        if (i == session_index || peer->fd < 0 || !session_in_room(peer, room_id)) {
+            continue;
+        }
+        net_send_packet(peer->fd, OP_MSG_PUSH, 0, push, n);
+    }
+
+    uint8_t ack[10] = {0, (uint8_t)STATUS_OK};
+    for (int i = 0; i < 8; i++) {
+        ack[2 + i] = (uint8_t)(ts >> (56 - 8 * i));
+    }
+    return send_response(ctx, OP_MSG_ACK, hdr->seq, ack, sizeof(ack));
+}
+
 /* --- entry point --- */
 
 int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
@@ -539,6 +614,9 @@ int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
     }
     if (hdr->opcode == OP_ROOM_LEAVE) {
         return handle_room_leave(ctx, session_index, hdr, payload, payload_len);
+    }
+    if (hdr->opcode == OP_MSG_SEND) {
+        return handle_msg_send(ctx, session_index, hdr, payload, payload_len);
     }
     if (hdr->opcode == OP_LOGOUT) {
         /* No response (packet.md 4.3). The Worker's connection teardown

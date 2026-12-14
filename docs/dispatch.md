@@ -14,6 +14,7 @@ Worker 收到完整封包後（`net_recv_packet()` 已負責收帧、驗 Magic�
 - `OP_LOGOUT` → 登出（見 §3.7）
 - `OP_ROOM_LIST_REQ` / `OP_ROOM_CREATE_REQ` → 列房、建房（見 §3.8、§3.9）
 - `OP_ROOM_JOIN_REQ` / `OP_ROOM_LEAVE` → 加入、離開房間（見 §3.10、§3.11）
+- `OP_MSG_SEND` → 發訊息，Worker 內推播（見 §3.12）
 - 其餘 OpCode → 错误回應（見 §3.3），不關連線（協定層錯誤除外）
 
 **依賴（皆已就緒）**：`db.h`（accounts）、`shm.h`（封鎖表、total_requests）、
@@ -110,7 +111,7 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 | 情境 | 回應 |
 |---|---|
 | 未登入（session.user_id == 0）且非註冊/登入指令 | `OP_ERROR_RESP(UNAUTHORIZED=2, seq 回顯)`，保留連線 |
-| 已登入但尚未實做（訊息、歷史） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
+| 已登入但尚未實做（歷史） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
 
 ### 3.6 OP_SERVER_INFO_REQ（未登入可呼叫，packet.md §4.2.1）
 
@@ -192,6 +193,30 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 - 流程：`session_leave_room()`。**無回應封包**（伺服器靜默確認）；本來就不是
   成員或房間不存在皆靜默忽略，回 `DISP_OK`。
 - 連線關閉時 session 槽位整個重置，房間清單隨之釋放，不需逐房退出。
+
+### 3.12 OP_MSG_SEND（需登入，packet.md §4.5）
+
+- 輸入：`room_id`(u32) ＋ `content`(string ≤ 4096 B)。解碼失敗 →
+  `OP_ERROR_RESP(PROTO_ERR)` + `DISP_CLOSE`。
+- 檢查順序（失敗回 `OP_MSG_ACK(status)`，只帶 status，連線保留）：
+  1. `content` 為空或 > 4096 B → `INVALID_INPUT`(9)。
+  2. 發送者 session 不在該房間（含房間不存在）→ `NOT_ROOM_MEMBER`(8)。
+- 成功流程：
+  1. `server_ts_ms` = `CLOCK_REALTIME` 的 Unix epoch 毫秒（packet.md §4.1 時間戳）。
+  2. `db_get_username()` 取發送者顯示名；失敗 → `INTERNAL_ERROR`(10)。
+  3. 對**本 Worker** session 表中**其他**連線（槽位 ≠ 發送者、`fd >= 0`、房間清單含
+     該房）送 `OP_MSG_PUSH`（seq=0）：`room_id`(u32) ＋ `sender_name`(string) ＋
+     `server_ts_ms`(u64) ＋ `content`(string)。**不推回發送者**（client 以 ACK 的
+     `server_ts_ms` 自行顯示，見 feat/client 的 docs/client_app.md §3）；同一使用者
+     的其他連線視為不同連線，照推。
+  4. 回 `OP_MSG_ACK`：`status=OK`(u16) ＋ `server_ts_ms`(u64)，回顯 seq。
+- **推播為 best-effort**：某個對端寫入失敗只略過該對端，不影響 ACK、不從這裡
+  關閉它的連線（該連線自己的 epoll 事件會偵測並走既有關閉流程）。
+- **本單位不含落盤與跨 Worker 廣播**：`MSG_ACK` 的「已投入落盤佇列」語意要到
+  Writer 單位（6）才成立；在那之前訊息只存在於在線連線，重啟即遺失。跨 Worker
+  的成員要到單位 7 才收得到。
+- **已知取捨**：對端以阻塞 `send` 寫入，慢消費者可能拖住整個 Worker 迴圈（與
+  worker_integration.md §5 的阻塞讀同類風險，壓測後再改非阻塞寫）。
 
 > 真封包層的協定錯誤（Magic、CRC、未知 OpCode 的帧）由 `net_recv_packet()`
 > 在進 dispatch 之前擋下，呼叫端直接關連線；不经过本模組。
@@ -283,3 +308,13 @@ logout 專屬測試（`test_worker` 目前不穩定，見 8.1 後記）。
 私人房密碼 REQUIRED/WRONG、session 房間清單已滿、離開無回應、PROTO_ERR 關線）。
 與設計落差：無。已知缺口：`member_count` 僅為本 Worker 視角（待單位 7）；
 房間清單已滿暫用 `INTERNAL_ERROR`（協定無專屬碼）。
+
+### 8.5 OP_MSG_SEND 單位（feat/server 5）
+
+`handle_msg_send()` 已落地，`tests/test_dispatch.c` 新增 `test_msg_send_checks`
+（非成員、空 / 超長 / 恰好 4096 B 內容、PROTO_ERR 關線）與
+`test_msg_send_pushes_to_room`（ACK 時間戳、不推回發送者、同房兩連線收到相同
+push、他房連線無事件、對端消失仍成功）。與設計落差：無。
+連動修改：兩個把 `OP_MSG_SEND` 當「已登入但未實做」的測試
+（`test_dispatch.c` 的 `test_unauthorized_and_unimplemented`、`test_worker.c`
+的 login e2e）改用仍未實做的 `OP_HISTORY_REQ`，worker_integration.md 同步。

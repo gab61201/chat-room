@@ -455,7 +455,7 @@ static void test_login_e2e_then_auth_routing(void) {
     assert(ulen == 5 && memcmp(resp + 8, "Carol", 5) == 0);
 
     /* logged in but unimplemented op: INTERNAL_ERROR, connection kept */
-    send_pkt(client[1], OP_MSG_SEND, 3, NULL, 0);
+    send_pkt(client[1], OP_HISTORY_REQ, 3, NULL, 0);
     assert(recv_response(client[1], &hdr, resp, sizeof(resp)) > 0);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(hdr.seq == 3);

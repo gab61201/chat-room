@@ -9,6 +9,8 @@
 #include "session.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -327,7 +329,7 @@ static void test_unauthorized_and_unimplemented(Fixture *f) {
     login_with(f, "frank", "pw", 7, &hdr, resp, sizeof(resp));
     assert(rd_u16(resp) == 0);
 
-    send_req(f, OP_MSG_SEND, 8, NULL, 0);
+    send_req(f, OP_HISTORY_REQ, 8, NULL, 0);
     recv_resp(f, &hdr, resp, sizeof(resp));
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(hdr.seq == 8);
@@ -756,6 +758,150 @@ static void test_room_join_leave_require_login(Fixture *f) {
     assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 2);
 }
 
+/* --- dispatch: messages (OP_MSG_SEND, in-Worker push) --- */
+
+static int msg_send_req(Fixture *f, uint16_t seq, uint32_t room_id,
+                        const char *content, size_t content_len) {
+    static uint8_t payload[4 + 2 + 5000];
+    uint32_t n = 0;
+    payload[n++] = (uint8_t)(room_id >> 24);
+    payload[n++] = (uint8_t)(room_id >> 16);
+    payload[n++] = (uint8_t)(room_id >> 8);
+    payload[n++] = (uint8_t)(room_id & 0xFF);
+    payload[n++] = (uint8_t)(content_len >> 8);
+    payload[n++] = (uint8_t)(content_len & 0xFF);
+    memcpy(payload + n, content, content_len);
+    n += (uint32_t)content_len;
+    return send_req(f, OP_MSG_SEND, seq, payload, n);
+}
+
+/* A second connection of the same Worker: own socketpair, own session. The
+ * test reads pushes from peer[1]. */
+typedef struct {
+    int srv;   /* in the session table */
+    int rd;    /* test reads pushes here */
+    int index;
+} Peer;
+
+static Peer add_peer(Fixture *f, uint32_t user_id, uint32_t room_id) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    Peer p = {sv[0], sv[1], session_add(&f->sessions, sv[0], 0)};
+    assert(p.index >= 0);
+    session_t *s = session_get(&f->sessions, (uint32_t)p.index);
+    session_set_user(s, user_id);
+    if (room_id != 0) {
+        assert(session_join_room(s, room_id) == SESS_OK);
+    }
+    return p;
+}
+
+static void peer_close(Peer *p) {
+    if (p->srv >= 0) close(p->srv);
+    if (p->rd >= 0) close(p->rd);
+    p->srv = p->rd = -1;
+}
+
+/* 1 if nothing is waiting to be read on fd. */
+static int nothing_pending(int fd) {
+    uint8_t b;
+    return recv(fd, &b, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN;
+}
+
+static void test_msg_send_checks(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    PacketHeader hdr;
+    uint8_t resp[64];
+
+    /* not a member yet */
+    assert(msg_send_req(f, 11, room, "hi", 2) == DISP_OK);
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 2 && hdr.opcode == OP_MSG_ACK && hdr.seq == 11);
+    assert(rd_u16(resp) == 8); /* NOT_ROOM_MEMBER */
+
+    assert(join_status(f, 12, room, "", &members) == 0);
+
+    /* empty / oversize content */
+    assert(msg_send_req(f, 13, room, "", 0) == DISP_OK);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 2 && rd_u16(resp) == 9); /* INVALID_INPUT */
+    static char big[4097];
+    memset(big, 'x', sizeof(big));
+    assert(msg_send_req(f, 14, room, big, 4097) == DISP_OK);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 2 && rd_u16(resp) == 9);
+
+    /* exactly 4096 is fine */
+    assert(msg_send_req(f, 15, room, big, 4096) == DISP_OK);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && rd_u16(resp) == 0);
+
+    /* truncated payload: PROTO_ERR + close */
+    uint8_t bad[5] = {0, 0, 0, 1, 0};
+    assert(send_req(f, OP_MSG_SEND, 16, bad, 5) == DISP_CLOSE);
+    recv_resp(f, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 1);
+}
+
+static void test_msg_send_pushes_to_room(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, other_room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(create_room_status(f, 11, "other", 0, "", &other_room) == 0);
+    assert(join_status(f, 12, room, "", &members) == 0);
+
+    Peer a = add_peer(f, 77, room);        /* in the room */
+    Peer b = add_peer(f, 78, room);        /* in the room */
+    Peer c = add_peer(f, 79, other_room);  /* elsewhere */
+
+    assert(msg_send_req(f, 20, room, "hello", 5) == DISP_OK);
+
+    /* sender: ACK with a plausible wall-clock timestamp */
+    PacketHeader hdr;
+    uint8_t resp[64];
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && hdr.opcode == OP_MSG_ACK && hdr.seq == 20);
+    assert(rd_u16(resp) == 0);
+    uint64_t ts = rd_u64(resp + 2);
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    uint64_t now_ms = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    assert(ts <= now_ms && now_ms - ts < 5000);
+    /* the sender is not pushed its own message */
+    assert(nothing_pending(f->cli));
+
+    /* both room members get the identical push (seq 0) */
+    int fds[2] = {a.rd, b.rd};
+    for (int i = 0; i < 2; i++) {
+        uint8_t push[128];
+        n = net_recv_packet(fds[i], &hdr, push, sizeof(push));
+        assert(hdr.opcode == OP_MSG_PUSH && hdr.seq == 0);
+        assert(rd_u32(push) == room);
+        assert(rd_u16(push + 4) == 5 && memcmp(push + 6, "alice", 5) == 0);
+        assert(rd_u64(push + 11) == ts);
+        assert(rd_u16(push + 19) == 5 && memcmp(push + 21, "hello", 5) == 0);
+        assert(n == 26);
+    }
+    /* a connection in another room hears nothing */
+    assert(nothing_pending(c.rd));
+
+    /* a peer that vanished does not break the send */
+    close(a.rd);
+    a.rd = -1;
+    assert(msg_send_req(f, 21, room, "again", 5) == DISP_OK);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && rd_u16(resp) == 0 && hdr.seq == 21);
+    uint8_t push[128];
+    n = net_recv_packet(b.rd, &hdr, push, sizeof(push));
+    assert(hdr.opcode == OP_MSG_PUSH && memcmp(push + 21, "again", 5) == 0);
+
+    peer_close(&a);
+    peer_close(&b);
+    peer_close(&c);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -831,6 +977,14 @@ int main(void) {
 
     fixture_setup(&f);
     test_room_join_leave_require_login(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_msg_send_checks(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_msg_send_pushes_to_room(&f);
     fixture_teardown(&f);
 
     printf("test_dispatch: all tests passed\n");
