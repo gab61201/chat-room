@@ -10,6 +10,7 @@ Worker 收到完整封包後（`net_recv_packet()` 已負責收帧、驗 Magic�
 
 - `OP_REGISTER_REQ` → 註冊
 - `OP_LOGIN_REQ` → 登入（含 shm 封鎖表連動）
+- `OP_SERVER_INFO_REQ` → 伺服器資訊（見 §3.6）
 - 其餘 OpCode → 错误回應（見 §3.3），不關連線（協定層錯誤除外）
 
 **依賴（皆已就緒）**：`db.h`（accounts）、`shm.h`（封鎖表、total_requests）、
@@ -18,7 +19,7 @@ Worker 收到完整封包後（`net_recv_packet()` 已負責收帧、驗 Magic�
 **明確排除（後續單位）**：
 - 心跳（OP_PING 發送、OP_PONG 處理、超時回收）
 - 聊天室 / 訊息 / 歷史業務
-- logout、server_info
+- logout
 - `online_users` 增減：登入成功(+1)與斷線清理(-1)分屬不同單位，為避免中間態
   不一致，**兩個邊都留給後續「session 生命週期／清理」單位一次接上**。
   本單位不碰 `online_users`。
@@ -109,6 +110,18 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 | 未登入（session.user_id == 0）且非註冊/登入指令 | `OP_ERROR_RESP(UNAUTHORIZED=2, seq 回顯)`，保留連線 |
 | 已登入但本單位未實做（房間、訊息、歷史、logout、server_info、PONG） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
 
+### 3.6 OP_SERVER_INFO_REQ（未登入可呼叫，packet.md §4.2.1）
+
+- 輸入：空 payload（`payload_len` 不為 0 時**忽略多餘位元組**，不視為協定錯誤，
+  理由：此指令無欄位可解，嚴格檢查沒有收益）。
+- 流程：持有 `shm->lock`，一次讀出 `online_users`、`total_rooms`、`total_requests`
+  （同一把鎖內讀三個值，確保快照一致），解鎖後回應。
+- 輸出：`OP_SERVER_INFO_RESP`，回顯 seq，payload 固定 16 bytes（Big-Endian）：
+  `online_users`(u32) ＋ `total_rooms`(u32) ＋ `total_requests`(u64)。
+- `total_requests` 已包含本封包（§3.1 前導先於分派執行）。
+- 無失敗分支；回應寫入失敗回 `DISP_ERR`。
+- 不新增 shm API：以 dispatch 內私有 helper 直接取鎖讀取。
+
 > 真封包層的協定錯誤（Magic、CRC、未知 OpCode 的帧）由 `net_recv_packet()`
 > 在進 dispatch 之前擋下，呼叫端直接關連線；不经过本模組。
 
@@ -166,3 +179,10 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
    user_id（不影響安全性：後續授權檢查仍看 user_id，用戶可重登）。
 3. 本單位尚未接進 `worker.c` 的 epoll 迴圈（client 位元組目前仍丢弃）；
    接線是下一個「Worker 整合」單位的範圍。
+
+### 8.1 OP_SERVER_INFO_REQ 單位（feat/server）
+
+`handle_server_info()` 已落地，`tests/test_dispatch.c` 新增
+`test_server_info_unauthenticated`：未登入呼叫即得 16 bytes 回應、seq 回顯、
+`online_users` / `total_rooms` / `total_requests` 與 shm 一致（`total_requests`
+含本封包），連續呼叫連線保留。與設計無落差。

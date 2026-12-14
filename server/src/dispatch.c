@@ -231,6 +231,29 @@ static int handle_login(DispatchCtx *ctx, uint32_t session_index,
     return send_login_status(ctx, hdr->seq, STATUS_INTERNAL_ERROR);
 }
 
+/* --- server info --- */
+
+/* docs/dispatch.md 3.6: one consistent snapshot of the global counters,
+ * answered even before login. */
+static int handle_server_info(DispatchCtx *ctx, const PacketHeader *hdr) {
+    pthread_mutex_lock(&ctx->shm->lock);
+    uint32_t online = ctx->shm->online_users;
+    uint32_t rooms = ctx->shm->total_rooms;
+    uint64_t requests = ctx->shm->total_requests;
+    pthread_mutex_unlock(&ctx->shm->lock);
+
+    uint8_t resp[16];
+    for (int i = 0; i < 4; i++) {
+        resp[i] = (uint8_t)(online >> (24 - 8 * i));
+        resp[4 + i] = (uint8_t)(rooms >> (24 - 8 * i));
+    }
+    for (int i = 0; i < 8; i++) {
+        resp[8 + i] = (uint8_t)(requests >> (56 - 8 * i));
+    }
+    return send_response(ctx, OP_SERVER_INFO_RESP, hdr->seq, resp,
+                         sizeof(resp));
+}
+
 /* --- entry point --- */
 
 int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
@@ -253,6 +276,8 @@ int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
         return handle_register(ctx, hdr, payload, payload_len);
     case OP_LOGIN_REQ:
         return handle_login(ctx, session_index, hdr, payload, payload_len);
+    case OP_SERVER_INFO_REQ:
+        return handle_server_info(ctx, hdr);
     case OP_PONG:
         /* Heartbeat reply: the preamble's session_touch already cleared
          * pending_ping (any packet is a liveness proof). No response —

@@ -365,6 +365,40 @@ static void test_total_requests_counts(Fixture *f) {
     assert(f->shm->total_requests == 4);
 }
 
+/* --- dispatch: server info --- */
+
+static uint64_t rd_u64(const uint8_t *p) {
+    return ((uint64_t)rd_u32(p) << 32) | rd_u32(p + 4);
+}
+
+static void test_server_info_unauthenticated(Fixture *f) {
+    PacketHeader hdr;
+    uint8_t resp[64];
+
+    /* seed shared state: two users online, three rooms */
+    assert(shm_online_add(f->shm) == SHM_OK);
+    assert(shm_online_add(f->shm) == SHM_OK);
+    f->shm->total_rooms = 3;
+
+    /* not logged in: still answered (packet.md 4.1 whitelist) */
+    int rc = send_req(f, OP_SERVER_INFO_REQ, 11, NULL, 0);
+    assert(rc == DISP_OK);
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 16);
+    assert(hdr.opcode == OP_SERVER_INFO_RESP);
+    assert(hdr.seq == 11);
+    assert(rd_u32(resp) == 2);        /* online_users */
+    assert(rd_u32(resp + 4) == 3);    /* total_rooms */
+    assert(rd_u64(resp + 8) == 1);    /* total_requests includes this one */
+
+    /* second call: counter advances, connection preserved */
+    send_req(f, OP_SERVER_INFO_REQ, 12, NULL, 0);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 16);
+    assert(hdr.seq == 12);
+    assert(rd_u64(resp + 8) == 2);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -404,6 +438,10 @@ int main(void) {
 
     fixture_setup(&f);
     test_total_requests_counts(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_server_info_unauthenticated(&f);
     fixture_teardown(&f);
 
     printf("test_dispatch: all tests passed\n");
