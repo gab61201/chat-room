@@ -251,6 +251,7 @@ int master_start(const char *host, uint16_t port, int n_workers,
                 Worker w;
                 DispatchCtx ctx;
                 ctx.client_fd = -1;
+                ctx.writer_fd = -1;
                 ctx.db = wdb;
                 ctx.shm = wshm;
                 ctx.sessions = &w.sessions; /* worker_start validates */

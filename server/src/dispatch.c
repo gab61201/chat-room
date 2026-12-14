@@ -4,6 +4,7 @@
 #include "dispatch.h"
 
 #include "net.h"
+#include "writer.h"
 
 #include <string.h>
 #include <time.h>
@@ -24,6 +25,7 @@
 /* Protocol error codes (packet.md §4.8 error_code values). */
 #define PERR_PROTO_ERR    1U
 #define PERR_UNAUTHORIZED 2U
+#define PERR_QUEUE_FULL   3U
 #define PERR_INTERNAL     5U
 
 /* Max rooms in one OP_ROOM_LIST_RESP (docs/dispatch.md 3.8). */
@@ -544,6 +546,23 @@ static int handle_msg_send(DispatchCtx *ctx, uint32_t session_index,
     push[n++] = (uint8_t)(content_len & 0xFF);
     memcpy(push + n, content, content_len);
     n += content_len;
+
+    /* Persistence first (docs/dispatch.md 3.12): once the message is queued
+     * the ACK is truthful. A full queue is refused before anybody is told
+     * about the message, so a retry cannot produce duplicates. */
+    if (ctx->writer_fd >= 0) {
+        DbMessage dm = {room_id, sender->user_id, ts,
+                        (const char *)content, content_len};
+        int wrc = writer_send(ctx->writer_fd, &dm);
+        if (wrc == WRITER_ERR_FULL) {
+            return send_error(ctx, hdr->seq, PERR_QUEUE_FULL,
+                              "write queue full");
+        }
+        if (wrc != WRITER_OK) {
+            return send_status(ctx, OP_MSG_ACK, hdr->seq,
+                               STATUS_INTERNAL_ERROR);
+        }
+    }
 
     /* Best-effort delivery to every OTHER connection of this Worker in the
      * room; a failing peer is skipped (its own epoll event closes it). */

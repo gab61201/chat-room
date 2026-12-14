@@ -7,6 +7,7 @@
 #include "db.h"
 #include "shm.h"
 #include "session.h"
+#include "writer.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -49,6 +50,8 @@ typedef struct {
     shm_global_t *shm;
     session_table_t sessions;
     int session_index;      /* the fixture connection's session slot */
+    int writer_tx;          /* Writer queue: sender end (dispatch writes) */
+    int writer_rx;          /* Writer queue: test reads queued datagrams */
 } Fixture;
 
 static void fixture_setup(Fixture *f) {
@@ -61,6 +64,10 @@ static void fixture_setup(Fixture *f) {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     f->cli = sv[0];
     f->srv = sv[1];
+    int wq[2];
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, wq) == 0);
+    f->writer_tx = wq[0];
+    f->writer_rx = wq[1];
 
     assert(shm_create(SHM_NAME, 64, &f->shm) == SHM_OK);
     assert(db_open(TEST_DB_PATH, &f->db) == DB_OK);
@@ -74,6 +81,8 @@ static void fixture_setup(Fixture *f) {
 static void fixture_teardown(Fixture *f) {
     close(f->cli);
     close(f->srv);
+    if (f->writer_tx >= 0) close(f->writer_tx);
+    close(f->writer_rx);
     session_table_destroy(&f->sessions);
     db_close(f->db);
     shm_detach(f->shm);
@@ -89,6 +98,7 @@ static DispatchCtx ctx_of(Fixture *f) {
     ctx.db = f->db;
     ctx.shm = f->shm;
     ctx.sessions = &f->sessions;
+    ctx.writer_fd = f->writer_tx;
     return ctx;
 }
 
@@ -902,6 +912,102 @@ static void test_msg_send_pushes_to_room(Fixture *f) {
     peer_close(&c);
 }
 
+/* --- dispatch: messages -> Writer queue (docs/dispatch.md 3.12) --- */
+
+static void test_msg_send_enqueues_for_persistence(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+    Peer a = add_peer(f, 77, room);
+
+    assert(msg_send_req(f, 12, room, "persist me", 10) == DISP_OK);
+    PacketHeader hdr;
+    uint8_t resp[64];
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && hdr.opcode == OP_MSG_ACK && rd_u16(resp) == 0);
+    uint64_t ts = rd_u64(resp + 2);
+
+    /* exactly one datagram reached the Writer queue, matching the ACK */
+    uint8_t dg[sizeof(WriterMsgHeader) + 64];
+    ssize_t r = recv(f->writer_rx, dg, sizeof(dg), MSG_DONTWAIT);
+    assert(r == (ssize_t)(sizeof(WriterMsgHeader) + 10));
+    WriterMsgHeader h;
+    memcpy(&h, dg, sizeof(h));
+    assert(h.room_id == room);
+    assert(h.sender_id == 1); /* alice's user_id */
+    assert(h.server_ts_ms == ts);
+    assert(h.content_len == 10);
+    assert(memcmp(dg + sizeof(h), "persist me", 10) == 0);
+    assert(nothing_pending(f->writer_rx));
+
+    /* rejected sends never reach the queue */
+    assert(msg_send_req(f, 13, room, "", 0) == DISP_OK);
+    net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(msg_send_req(f, 14, 9999, "x", 1) == DISP_OK);
+    net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(nothing_pending(f->writer_rx));
+
+    peer_close(&a);
+}
+
+static void test_msg_send_queue_full(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+    Peer a = add_peer(f, 77, room);
+
+    /* clog the queue until the Writer would be refused */
+    static char big[DB_MSG_CONTENT_MAX];
+    memset(big, 'x', sizeof(big));
+    DbMessage filler = {room, 1, 1, big, DB_MSG_CONTENT_MAX};
+    int rc = WRITER_OK;
+    for (int i = 0; i < 100000 && rc == WRITER_OK; i++) {
+        rc = writer_send(f->writer_tx, &filler);
+    }
+    assert(rc == WRITER_ERR_FULL);
+
+    /* QUEUE_FULL (3): an ERROR_RESP echoing seq; nothing pushed, no ACK */
+    PacketHeader hdr;
+    uint8_t resp[64];
+    assert(msg_send_req(f, 20, room, "dropped", 7) == DISP_OK);
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n >= 2 && hdr.opcode == OP_ERROR_RESP && hdr.seq == 20);
+    assert(rd_u16(resp) == 3);
+    assert(nothing_pending(f->cli));
+    assert(nothing_pending(a.rd));
+
+    /* once the Writer catches up the very same send succeeds */
+    uint8_t sink[sizeof(WriterMsgHeader) + DB_MSG_CONTENT_MAX];
+    while (recv(f->writer_rx, sink, sizeof(sink), MSG_DONTWAIT) > 0) {
+    }
+    assert(msg_send_req(f, 21, room, "retry", 5) == DISP_OK);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && hdr.opcode == OP_MSG_ACK && rd_u16(resp) == 0);
+    uint8_t push[128];
+    net_recv_packet(a.rd, &hdr, push, sizeof(push));
+    assert(hdr.opcode == OP_MSG_PUSH);
+
+    peer_close(&a);
+}
+
+static void test_msg_send_without_writer(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+
+    /* no Writer attached: persistence is skipped, the send still works */
+    close(f->writer_tx);
+    f->writer_tx = -1;
+    assert(msg_send_req(f, 12, room, "hi", 2) == DISP_OK);
+    PacketHeader hdr;
+    uint8_t resp[64];
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && hdr.opcode == OP_MSG_ACK && rd_u16(resp) == 0);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -985,6 +1091,18 @@ int main(void) {
 
     fixture_setup(&f);
     test_msg_send_pushes_to_room(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_msg_send_enqueues_for_persistence(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_msg_send_queue_full(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_msg_send_without_writer(&f);
     fixture_teardown(&f);
 
     printf("test_dispatch: all tests passed\n");

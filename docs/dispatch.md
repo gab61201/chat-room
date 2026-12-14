@@ -35,6 +35,7 @@ typedef struct {
     Db             *db;        /* accounts 存取 */
     shm_global_t   *shm;       /* total_requests、封鎖表 */
     session_table_t *sessions; /* 連線 session 狀態 */
+    int             writer_fd; /* 落盤佇列（writer.md §2）的傳送端；< 0 = 未接 Writer */
 } DispatchCtx;
 
 typedef enum {
@@ -201,20 +202,29 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 - 檢查順序（失敗回 `OP_MSG_ACK(status)`，只帶 status，連線保留）：
   1. `content` 為空或 > 4096 B → `INVALID_INPUT`(9)。
   2. 發送者 session 不在該房間（含房間不存在）→ `NOT_ROOM_MEMBER`(8)。
-- 成功流程：
+- 成功流程（順序是刻意的：**先入佇列、成功才推播與 ACK**）：
   1. `server_ts_ms` = `CLOCK_REALTIME` 的 Unix epoch 毫秒（packet.md §4.1 時間戳）。
   2. `db_get_username()` 取發送者顯示名；失敗 → `INTERNAL_ERROR`(10)。
-  3. 對**本 Worker** session 表中**其他**連線（槽位 ≠ 發送者、`fd >= 0`、房間清單含
+  3. **投遞落盤佇列**（`ctx->writer_fd >= 0` 時）：`writer_send()` 送出
+     `{room_id, sender user_id, server_ts_ms, content}`。
+     - `WRITER_ERR_FULL` → `OP_ERROR_RESP(QUEUE_FULL=3, "write queue full")`
+       （packet.md §4.7，回顯 seq）；**不推播、不回 ACK**，連線保留。
+     - 其他錯誤 → `OP_MSG_ACK(status=INTERNAL_ERROR)`，同樣不推播。
+     - `ctx->writer_fd < 0` 表示未接 Writer（單元測試或尚未接線），略過這一步。
+  4. 對**本 Worker** session 表中**其他**連線（槽位 ≠ 發送者、`fd >= 0`、房間清單含
      該房）送 `OP_MSG_PUSH`（seq=0）：`room_id`(u32) ＋ `sender_name`(string) ＋
      `server_ts_ms`(u64) ＋ `content`(string)。**不推回發送者**（client 以 ACK 的
      `server_ts_ms` 自行顯示，見 feat/client 的 docs/client_app.md §3）；同一使用者
      的其他連線視為不同連線，照推。
-  4. 回 `OP_MSG_ACK`：`status=OK`(u16) ＋ `server_ts_ms`(u64)，回顯 seq。
+  5. 回 `OP_MSG_ACK`：`status=OK`(u16) ＋ `server_ts_ms`(u64)，回顯 seq。
+- **為何先入佇列再推播**：若先推播後才發現佇列滿，會出現「對方已看到、發送者卻被告知
+  失敗」的矛盾（發送者重送會造成重複）。先入佇列則 ACK 的語意單純：「已受理，
+  既會送達也會落盤」。代價：入佇列成功但推播中途失敗的對端只是漏收，與 best-effort
+  推播一致。
 - **推播為 best-effort**：某個對端寫入失敗只略過該對端，不影響 ACK、不從這裡
   關閉它的連線（該連線自己的 epoll 事件會偵測並走既有關閉流程）。
-- **本單位不含落盤與跨 Worker 廣播**：`MSG_ACK` 的「已投入落盤佇列」語意要到
-  Writer 單位（6）才成立；在那之前訊息只存在於在線連線，重啟即遺失。跨 Worker
-  的成員要到單位 7 才收得到。
+- **不含跨 Worker 廣播**：其他 Worker 上的成員要到單位 7 才收得到。落盤佇列由
+  Master fork 的 Writer 消化（單位 6c-2 接線；本單位只定義 dispatch 端的投遞）。
 - **已知取捨**：對端以阻塞 `send` 寫入，慢消費者可能拖住整個 Worker 迴圈（與
   worker_integration.md §5 的阻塞讀同類風險，壓測後再改非阻塞寫）。
 

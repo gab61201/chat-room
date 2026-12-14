@@ -30,6 +30,10 @@ typedef struct {
     Db              *db;        /* accounts access */
     shm_global_t    *shm;       /* total_requests, login block table */
     session_table_t *sessions;  /* connection session states */
+    int              writer_fd; /* send end of the Writer queue
+                                 * (docs/writer.md); < 0 = no Writer, the
+                                 * persistence step of OP_MSG_SEND is
+                                 * skipped. Every constructor must set it. */
 } DispatchCtx;
 
 typedef enum {
