@@ -5,9 +5,9 @@
 
 ## 1. 定位與範圍
 
-封裝 SQLite 存取，本單位只做 **accounts 表**（註冊與帳密驗證），供後續
-register/login 業務單位使用。聊天室、歷史訊息、User→Room 關係表是後續
-單位，不在本單位範圍。
+封裝 SQLite 存取。最初單位做 **accounts 表**（註冊與帳密驗證）；
+feat/server 的單位 3 追加 **rooms 表**（建房、列房、查房、驗房間密碼，見 §8）。
+歷史訊息、messages 表是後續單位（Writer）。
 
 職責界線（server.md §1）：
 
@@ -115,7 +115,8 @@ int db_lookup_user_id(Db *db, const char *account, uint32_t *out_user_id);
 
 ## 5. 不在本單位的範圍（明確排除）
 
-- rooms / messages / room_members 表與歷史查詢（後續 Writer、業務單位）。
+- messages 表與歷史查詢（後續 Writer、業務單位）。房間成員（room_members）
+  不入 DB：成員是連線期的暫態，存在 Worker session 與（之後）Master 的路由表。
 - Writer 的批次落盤（write-behind，server.md §5）。
 - 連線池、交易包裝：一個 Db = 一個 sqlite3 connection，呼叫端自行
   序向使用，模組內部不開執行緒。
@@ -149,3 +150,92 @@ int db_lookup_user_id(Db *db, const char *account, uint32_t *out_user_id);
    shm（-200）、session（-300）不重疊。
 5. 後補 `db_lookup_user_id()`（dispatch 單位連動，見 §4 註解與
    docs/dispatch.md §3.4）。
+## 8. rooms 表與房間 API（feat/server 單位 3）
+
+### 8.1 Schema
+
+```sql
+CREATE TABLE IF NOT EXISTS rooms (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT, -- 即 room_id
+    name          TEXT    NOT NULL UNIQUE,           -- 房名 ≤ 64 B，全伺服器唯一
+    is_private    INTEGER NOT NULL,                  -- 0 公開 / 1 私人（需密碼）
+    password_hash TEXT,                              -- 私人：crypt $6$；公開：NULL
+    created_ms    INTEGER NOT NULL                   -- Unix epoch ms
+);
+```
+
+由 `db_init_schema()` 一併建立（`IF NOT EXISTS`，冪等）。`member_count`
+**不存 DB**：它是連線期暫態，由後續房間成員單位補上。
+
+### 8.2 介面
+
+```c
+#define DB_ROOM_NAME_MAX      64U
+#define DB_ROOM_PASSWORD_MAX  128U
+
+DB_ERR_BAD_PASSWORD = -404  /* 房間密碼不符（私人房間） */
+
+typedef struct {
+    uint32_t id;
+    char     name[DB_ROOM_NAME_MAX + 1]; /* NUL 結尾 */
+    uint8_t  is_private;
+} DbRoom;
+
+/* 建房。name 非空且 ≤ 64 B。is_private = 1 時 password 必須非空且 ≤ 128 B，
+ * 以 §2.2 同一套 crypt $6$ 雜湊入庫；is_private = 0 時 password 被忽略
+ * （可為 NULL 或 ""），password_hash 存 NULL。成功回 DB_OK，*out_id 帶回
+ * room_id。房名重複回 DB_ERR_EXISTS；參數不合回 DB_ERR_ARG；sqlite 錯誤回
+ * DB_ERR_IO。 */
+int db_create_room(Db *db, const char *name, int is_private,
+                   const char *password, uint32_t *out_id);
+
+/* 以 id 取房間。不存在回 DB_ERR_NOT_FOUND。 */
+int db_get_room(Db *db, uint32_t room_id, DbRoom *out);
+
+/* 列房間，依 id 遞增。keyword 為子字串比對房名（區分大小寫、不解釋萬用字元；
+ * NULL 或 "" = 全部；> 64 B 回 DB_ERR_ARG）。結果最多 cap 筆寫入 out，
+ * 實際筆數經 *out_count 帶回。**含私人房間**（以 is_private 標示，client 顯示
+ * 「[私人]」）。回應封包大小上限（packet.md §4.1）由呼叫端控制 cap。 */
+int db_list_rooms(Db *db, const char *keyword, DbRoom *out, size_t cap,
+                  size_t *out_count);
+
+/* 驗證加入密碼。公開房間一律回 DB_OK（忽略 password）。私人房間：password
+ * 為 NULL / "" 或不符回 DB_ERR_BAD_PASSWORD；符合回 DB_OK。房間不存在回
+ * DB_ERR_NOT_FOUND；password > 128 B 回 DB_ERR_ARG。「未提供密碼」與「密碼錯」
+ * 的區分（ROOM_PASSWORD_REQUIRED vs WRONG）由呼叫端以 db_get_room 的
+ * is_private + 是否為空字串決定。 */
+int db_verify_room_password(Db *db, uint32_t room_id, const char *password);
+```
+
+### 8.3 取捨
+
+- **列表含私人房間**：與 `feat/client` 已實做的「[私人]」顯示一致；packet.md
+  §4.4「列出全部公開聊天室」的「公開」解讀為「可被搜尋到」。加入仍需密碼。
+- **`instr()` 而非 `LIKE`**：避免使用者關鍵字中的 `%` / `_` 被當萬用字元。
+- **雜湊重用**：抽出 `hash_new_password()` 供註冊與建房共用，行為不變。
+- **不在本單位**：`total_rooms` 的 shm 同步與 dispatch handler（單位 4）。
+
+### 8.4 測試大綱（tests/test_db.c）
+
+1. 建公開房：id 遞增；同名再建回 DB_ERR_EXISTS。
+2. 建私人房：密碼不明文入庫（掃主檔與 `-wal`）；私人房缺密碼 / 空密碼回
+   DB_ERR_ARG；公開房帶密碼被忽略。
+3. 參數：NULL / 空房名 / 65 B 房名 / 129 B 密碼回 DB_ERR_ARG。
+4. `db_get_room`：欄位正確；不存在回 DB_ERR_NOT_FOUND。
+5. `db_list_rooms`：空表回 0 筆；全部依 id 排序；keyword 子字串比對；
+   `%` 不當萬用字元；cap 截斷；私人房間在列。
+6. `db_verify_room_password`：公開房任何密碼 OK；私人房正確 OK、錯誤 /
+   空 / NULL 回 BAD_PASSWORD；不存在回 NOT_FOUND。
+
+### 8.5 實做狀態
+
+`server/src/db.c` 已落地，`tests/test_db.c` 新增 `test_rooms`（5 組，覆蓋 §8.4
+大綱）全部通過；`test_dispatch`、`test_session`、`test_server_main` 無回歸。
+與設計落差：
+
+1. `hash_new_password()` 輸出緩衝為 128 B（SHA-512 crypt 整串約 106 字元），
+   註冊與建房共用；註冊行為不變。
+2. rooms 表與 accounts 表同在 `db_init_schema()` 一次建立。
+3. `db_verify_room_password` 對公開房間仍先查房（不存在回 NOT_FOUND），
+   不是無條件 OK。
+4. 尚未接進 dispatch / 啟動流程（單位 4：`total_rooms` 同步與 `OP_ROOM_*`）。
