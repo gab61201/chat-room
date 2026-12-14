@@ -332,6 +332,21 @@ static void test_e2e_messages_persisted(void) {
     recv_response(b, &hdr, push, sizeof(push));
     assert(hdr.opcode == OP_MSG_PUSH);
 
+    /* history over the wire: the Writer commits in batches, so poll until
+     * both messages are visible (it must happen within a couple of seconds) */
+    uint32_t got = 0;
+    for (int tries = 0; tries < 40 && got < 2; tries++) {
+        uint8_t hp[8] = {(uint8_t)(room >> 24), (uint8_t)(room >> 16),
+                         (uint8_t)(room >> 8), (uint8_t)room, 0, 0, 0, 0};
+        send_pkt(a, OP_HISTORY_REQ, 9, hp, 8);
+        uint8_t hr[1024];
+        recv_response(a, &hdr, hr, sizeof(hr));
+        assert(hdr.opcode == OP_HISTORY_RESP && rd_u16(hr) == 0);
+        got = rd_u32(hr + 6);
+        if (got < 2) nap_ms(50);
+    }
+    assert(got == 2);
+
     close(a);
     close(b);
 

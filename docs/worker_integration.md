@@ -115,7 +115,7 @@ close_connection(fd)：close(fd) → session_remove_fd() →
 7. **註冊端到端**：派發 fd → client 送 `OP_REGISTER_REQ` → 收到
    `OP_REGISTER_RESP(status=OK, user_id=1)`。
 8. **登入端到端 + 授权路由**：注册→登入收 `OP_LOGIN_RESP(OK, username)`；
-   再送 `OP_HISTORY_REQ` → `OP_ERROR_RESP(INTERNAL_ERROR)`（已登入未實做）。
+   再送 server 專屬的 `OP_MSG_PUSH` → `OP_ERROR_RESP(INTERNAL_ERROR)`（已登入但不處理）。
 9. **垃圾位元組**：送非封包位元組 → 收到 `OP_ERROR_RESP(PROTO_ERR)`，
    隨後 EOF（Worker 關線）；Master 端收到關闭回報 count=1。
 10. 舊 slice 5 语义更新：client 送垃圾後，除了關闭回報，現在多一個

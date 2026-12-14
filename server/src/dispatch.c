@@ -589,6 +589,79 @@ static int handle_msg_send(DispatchCtx *ctx, uint32_t session_index,
     return send_response(ctx, OP_MSG_ACK, hdr->seq, ack, sizeof(ack));
 }
 
+/* --- OP_HISTORY_REQ (docs/dispatch.md 3.13) --- */
+
+#define DISP_HISTORY_DEFAULT 50U
+
+static int handle_history(DispatchCtx *ctx, uint32_t session_index,
+                          const PacketHeader *hdr, const uint8_t *payload,
+                          uint32_t payload_len) {
+    uint32_t cur = 0, room_id, limit;
+    if (decode_u32(payload, payload_len, &cur, &room_id) < 0 ||
+        decode_u32(payload, payload_len, &cur, &limit) < 0) {
+        send_error(ctx, hdr->seq, PERR_PROTO_ERR, "malformed history request");
+        return DISP_CLOSE;
+    }
+    if (limit == 0) {
+        limit = DISP_HISTORY_DEFAULT;
+    } else if (limit > DB_HISTORY_MAX) {
+        limit = DB_HISTORY_MAX;
+    }
+    session_t *s = session_get(ctx->sessions, session_index);
+    if (!session_in_room(s, room_id)) {
+        return send_status(ctx, OP_HISTORY_RESP, hdr->seq,
+                           STATUS_NOT_ROOM_MEMBER);
+    }
+
+    static DbHistoryMsg hist[DB_HISTORY_MAX];
+    size_t count = 0;
+    if (db_load_history(ctx->db, room_id, limit, hist, &count) != DB_OK) {
+        return send_status(ctx, OP_HISTORY_RESP, hdr->seq,
+                           STATUS_INTERNAL_ERROR);
+    }
+
+    /* The whole response must fit one packet: drop from the OLDEST end until
+     * it does, so what is left is the newest contiguous run. */
+    size_t first = 0, bytes = 10;
+    for (size_t i = count; i > 0; i--) {
+        size_t sz = 2 + strlen(hist[i - 1].sender_name) + 8 + 2 +
+                    hist[i - 1].content_len;
+        if (bytes + sz > PROTO_MAX_PAYLOAD) {
+            first = i;
+            break;
+        }
+        bytes += sz;
+    }
+
+    static uint8_t out[PROTO_MAX_PAYLOAD];
+    uint32_t n = 0;
+    out[n++] = 0;
+    out[n++] = (uint8_t)STATUS_OK;
+    for (int i = 0; i < 4; i++) {
+        out[n++] = (uint8_t)(room_id >> (24 - 8 * i));
+    }
+    uint32_t kept = (uint32_t)(count - first);
+    for (int i = 0; i < 4; i++) {
+        out[n++] = (uint8_t)(kept >> (24 - 8 * i));
+    }
+    for (size_t i = first; i < count; i++) {
+        const DbHistoryMsg *m = &hist[i];
+        size_t nlen = strlen(m->sender_name);
+        out[n++] = (uint8_t)(nlen >> 8);
+        out[n++] = (uint8_t)(nlen & 0xFF);
+        memcpy(out + n, m->sender_name, nlen);
+        n += (uint32_t)nlen;
+        for (int b = 0; b < 8; b++) {
+            out[n++] = (uint8_t)(m->server_ts_ms >> (56 - 8 * b));
+        }
+        out[n++] = (uint8_t)(m->content_len >> 8);
+        out[n++] = (uint8_t)(m->content_len & 0xFF);
+        memcpy(out + n, m->content, m->content_len);
+        n += m->content_len;
+    }
+    return send_response(ctx, OP_HISTORY_RESP, hdr->seq, out, n);
+}
+
 int dispatch_deliver_push(DispatchCtx *ctx, const uint8_t *buf, uint32_t len) {
     if (ctx == NULL || ctx->sessions == NULL || buf == NULL || len < 4) {
         return 0;
@@ -663,6 +736,9 @@ int dispatch_packet(DispatchCtx *ctx, uint32_t session_index,
     }
     if (hdr->opcode == OP_MSG_SEND) {
         return handle_msg_send(ctx, session_index, hdr, payload, payload_len);
+    }
+    if (hdr->opcode == OP_HISTORY_REQ) {
+        return handle_history(ctx, session_index, hdr, payload, payload_len);
     }
     if (hdr->opcode == OP_LOGOUT) {
         /* No response (packet.md 4.3). The Worker's connection teardown

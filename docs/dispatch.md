@@ -113,7 +113,7 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 | 情境 | 回應 |
 |---|---|
 | 未登入（session.user_id == 0）且非註冊/登入指令 | `OP_ERROR_RESP(UNAUTHORIZED=2, seq 回顯)`，保留連線 |
-| 已登入但尚未實做（歷史） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
+| 已登入但 server 不處理的 OpCode（例如只該由 server 發出的 `OP_MSG_PUSH`） | `OP_ERROR_RESP(INTERNAL_ERROR=5, seq 回顯, message="not implemented")`，保留連線 |
 
 ### 3.6 OP_SERVER_INFO_REQ（未登入可呼叫，packet.md §4.2.1）
 
@@ -234,6 +234,24 @@ Payload 編解碼輔助（string 欄位 = `uint16` Big-Endian 長度 + 內容，
 > 真封包層的協定錯誤（Magic、CRC、未知 OpCode 的帧）由 `net_recv_packet()`
 > 在進 dispatch 之前擋下，呼叫端直接關連線；不经过本模組。
 
+### 3.13 OP_HISTORY_REQ（需登入，packet.md §4.6）
+
+- 輸入：`room_id`(u32) ＋ `limit`(u32)。payload 不足 8 B → `OP_ERROR_RESP(PROTO_ERR)`
+  + `DISP_CLOSE`。
+- `limit` 正規化：`0` → 預設 50；`> 200` → 夾到 200（packet.md：上限 200 筆）。
+- 檢查（失敗回 `OP_HISTORY_RESP(status)`，只帶 status，連線保留）：
+  1. 發送者 session 不在該房間（含房間不存在）→ `NOT_ROOM_MEMBER`(8)，與 `OP_MSG_SEND`
+     一致：沒加入就看不到內容。
+  2. `db_load_history()` 失敗 → `INTERNAL_ERROR`(10)。
+- 成功回應：`status=OK`(u16) ＋ `room_id`(u32) ＋ `count`(u32) ＋ `count` 筆
+  （`sender_name`(string) ＋ `server_ts_ms`(u64) ＋ `content`(string)），**舊 → 新**。
+- **整包 ≤ 64 KB**（`PROTO_MAX_PAYLOAD`）：資料庫取回「最新 limit 筆」後，從**最舊**的
+  開始捨棄直到放得進；`count` 回報實際筆數。留下的永遠是最新的連續一段，client 要更早的
+  需另行分頁（協定目前不支援，列為已知限制）。
+- 不經 Writer（server.md §5）：Worker 以自己的 DB 連線直接讀。Writer 批次尚未提交的
+  訊息暫時查不到（最多數十毫秒），這是批次落盤的已知取捨。
+- 無房內成員狀態變動、不推播。
+
 ## 4. 回應封包格式（packet.md §4.3、§4.7）
 
 - `OP_REGISTER_RESP`：`status` (u16) ＋ `user_id` (u32，status=0 时)。
@@ -331,3 +349,16 @@ push、他房連線無事件、對端消失仍成功）。與設計落差：無�
 連動修改：兩個把 `OP_MSG_SEND` 當「已登入但未實做」的測試
 （`test_dispatch.c` 的 `test_unauthorized_and_unimplemented`、`test_worker.c`
 的 login e2e）改用仍未實做的 `OP_HISTORY_REQ`，worker_integration.md 同步。
+
+### 8.6 OP_HISTORY_REQ 單位（feat/server 8）
+
+`handle_history()` 已落地（§3.13）。測試（`test_dispatch`）：基本順序與 `limit` 取最新 N 筆、
+空房間回 count 0、`limit` 0→50 與 >200→200、非成員／不存在房間→`NOT_ROOM_MEMBER`、payload
+過短→`PROTO_ERR`+`DISP_CLOSE`、未登入→`UNAUTHORIZED`、30 筆 4 KB 訊息時整包 ≤ 64 KB 且保留
+**最新** 15 筆。`test_server_main` 的黑箱測試另以真 TCP 輪詢歷史直到 Writer 提交可見。
+
+連動：「已登入但不處理」的探測改用只該由 server 發出的 `OP_MSG_PUSH`（`test_dispatch`、
+`test_worker`、worker_integration.md 同步），因為已沒有未實做的 C→S 請求。
+
+已知限制：訊息被截到 64 KB 時，client 無法往更早分頁（協定無游標）；Writer 尚未提交的
+訊息短暫查不到。

@@ -348,7 +348,7 @@ static void test_unauthorized_and_unimplemented(Fixture *f) {
     login_with(f, "frank", "pw", 7, &hdr, resp, sizeof(resp));
     assert(rd_u16(resp) == 0);
 
-    send_req(f, OP_HISTORY_REQ, 8, NULL, 0);
+    send_req(f, OP_MSG_PUSH, 8, NULL, 0); /* server-only opcode */
     recv_resp(f, &hdr, resp, sizeof(resp));
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(hdr.seq == 8);
@@ -1148,6 +1148,169 @@ static void test_deliver_push(Fixture *f) {
     peer_close(&c);
 }
 
+/* --- dispatch: history (OP_HISTORY_REQ, docs/dispatch.md 3.13) --- */
+
+static int history_req(Fixture *f, uint16_t seq, uint32_t room_id,
+                       uint32_t limit) {
+    uint8_t payload[8];
+    for (int i = 0; i < 4; i++) {
+        payload[i] = (uint8_t)(room_id >> (24 - 8 * i));
+        payload[4 + i] = (uint8_t)(limit >> (24 - 8 * i));
+    }
+    return send_req(f, OP_HISTORY_REQ, seq, payload, 8);
+}
+
+/* Store `n` messages for sender 1 straight into the DB: message i has
+ * timestamp 1000 + i and content "m<i>" padded with 'x' to `len` bytes. */
+static void seed_messages(Fixture *f, uint32_t room, int n, uint32_t len) {
+    static char text[DB_MSG_CONTENT_MAX];
+    for (int i = 0; i < n; i++) {
+        memset(text, 'x', len);
+        int w = snprintf(text, len, "m%d", i);
+        if ((uint32_t)w < len) text[w] = 'x'; /* snprintf wrote a NUL */
+        DbMessage m = {room, 1, 1000 + (uint64_t)i, text, len};
+        assert(db_insert_messages(f->db, &m, 1) == DB_OK);
+    }
+}
+
+/* Parse an OP_HISTORY_RESP body: returns count; names/ts/contents-prefix of
+ * entry k go to the out arrays when non-NULL. */
+static uint32_t parse_history(const uint8_t *p, uint32_t room,
+                              uint64_t *ts, char first_char[][8],
+                              size_t cap) {
+    assert(rd_u16(p) == 0);
+    assert(rd_u32(p + 2) == room);
+    uint32_t count = rd_u32(p + 6);
+    uint32_t off = 10;
+    for (uint32_t k = 0; k < count; k++) {
+        uint16_t nl = rd_u16(p + off);
+        assert(nl == 5 && memcmp(p + off + 2, "alice", 5) == 0);
+        off += 2 + nl;
+        uint64_t t = rd_u64(p + off);
+        off += 8;
+        uint16_t cl = rd_u16(p + off);
+        off += 2;
+        if (k < cap) {
+            if (ts) ts[k] = t;
+            if (first_char) {
+                size_t c = cl < 7 ? cl : 7;
+                memcpy(first_char[k], p + off, c);
+                first_char[k][c] = '\0';
+            }
+        }
+        off += cl;
+    }
+    return count;
+}
+
+static void test_history_basic_and_limit(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+    seed_messages(f, room, 3, 4);
+
+    static uint8_t resp[PROTO_MAX_PAYLOAD];
+    PacketHeader hdr;
+    uint64_t ts[8];
+    char txt[8][8];
+
+    /* limit 0 = default: all 3, oldest first, echoing seq */
+    assert(history_req(f, 20, room, 0) == DISP_OK);
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n > 0 && hdr.opcode == OP_HISTORY_RESP && hdr.seq == 20);
+    assert(parse_history(resp, room, ts, txt, 8) == 3);
+    assert(ts[0] == 1000 && ts[1] == 1001 && ts[2] == 1002);
+    assert(strcmp(txt[0], "m0xx") == 0 && strcmp(txt[2], "m2xx") == 0);
+
+    /* limit 2: the newest two, still oldest first */
+    assert(history_req(f, 21, room, 2) == DISP_OK);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(parse_history(resp, room, ts, txt, 8) == 2);
+    assert(ts[0] == 1001 && ts[1] == 1002);
+
+    /* an empty room is a valid, empty answer */
+    uint32_t empty = 0;
+    assert(create_room_status(f, 22, "quiet", 0, "", &empty) == 0);
+    assert(join_status(f, 23, empty, "", &members) == 0);
+    assert(history_req(f, 24, empty, 0) == DISP_OK);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 10 && parse_history(resp, empty, NULL, NULL, 0) == 0);
+}
+
+static void test_history_limit_rules(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+    seed_messages(f, room, 205, 4);
+
+    static uint8_t resp[PROTO_MAX_PAYLOAD];
+    PacketHeader hdr;
+    uint64_t ts[256];
+
+    assert(history_req(f, 20, room, 0) == DISP_OK); /* default 50 */
+    net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(parse_history(resp, room, ts, NULL, 256) == 50);
+    assert(ts[49] == 1000 + 204); /* newest last */
+
+    assert(history_req(f, 21, room, 1000) == DISP_OK); /* clamped to 200 */
+    net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(parse_history(resp, room, ts, NULL, 256) == 200);
+    assert(ts[0] == 1000 + 5 && ts[199] == 1000 + 204);
+}
+
+static void test_history_checks(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    static uint8_t resp[64];
+    PacketHeader hdr;
+
+    /* not a member (never joined) and unknown room: NOT_ROOM_MEMBER */
+    assert(history_req(f, 20, room, 0) == DISP_OK);
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 2 && hdr.opcode == OP_HISTORY_RESP && hdr.seq == 20);
+    assert(rd_u16(resp) == 8);
+    assert(history_req(f, 21, 9999, 0) == DISP_OK);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n == 2 && hdr.opcode == OP_HISTORY_RESP && rd_u16(resp) == 8);
+
+    /* payload shorter than room_id + limit: protocol error, close */
+    uint8_t shortp[4] = {0, 0, 0, 1};
+    assert(send_req(f, OP_HISTORY_REQ, 22, shortp, 4) == DISP_CLOSE);
+    n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && hdr.seq == 22 && rd_u16(resp) == 1);
+}
+
+static void test_history_requires_login(Fixture *f) {
+    static uint8_t resp[64];
+    PacketHeader hdr;
+    assert(history_req(f, 30, 1, 0) == DISP_OK);
+    net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 2);
+}
+
+static void test_history_size_cap(Fixture *f) {
+    login_as(f, "alice");
+    uint32_t room = 0, members = 0;
+    assert(create_room_status(f, 10, "lobby", 0, "", &room) == 0);
+    assert(join_status(f, 11, room, "", &members) == 0);
+    /* 30 maximal messages ~ 123 KB: cannot fit one 64 KB response */
+    seed_messages(f, room, 30, DB_MSG_CONTENT_MAX);
+
+    static uint8_t resp[PROTO_MAX_PAYLOAD];
+    PacketHeader hdr;
+    uint64_t ts[64];
+    assert(history_req(f, 20, room, 200) == DISP_OK);
+    int n = net_recv_packet(f->cli, &hdr, resp, sizeof(resp));
+    assert(n > 0 && n <= (int)PROTO_MAX_PAYLOAD && hdr.opcode == OP_HISTORY_RESP);
+    uint32_t count = parse_history(resp, room, ts, NULL, 64);
+    /* (65536 - 10) / (2 + 5 + 8 + 2 + 4096) = 15: the NEWEST 15 survive */
+    assert(count == 15);
+    assert(ts[0] == 1000 + 15 && ts[14] == 1000 + 29);
+}
+
 /* --- main --- */
 
 int main(void) {
@@ -1259,6 +1422,26 @@ int main(void) {
 
     fixture_setup(&f);
     test_deliver_push(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_history_basic_and_limit(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_history_limit_rules(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_history_checks(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_history_requires_login(&f);
+    fixture_teardown(&f);
+
+    fixture_setup(&f);
+    test_history_size_cap(&f);
     fixture_teardown(&f);
 
     printf("test_dispatch: all tests passed\n");
