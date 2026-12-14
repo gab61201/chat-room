@@ -131,3 +131,61 @@ loop:
 4. 連結 libchatnet（為了 `log_msg`）；Makefile 的 `test_writer` 規則與
    `SERVER_TEST_OBJS`（`chat-server` 用）都已加入 `server_writer.o`。
 5. 尚未 fork、尚未被 Worker 呼叫：`writer_send` 的實際接線與 `QUEUE_FULL` 回應是 6c。
+
+## 8. 接線：Master fork Writer、Worker 投遞（6c-2）
+
+### 8.1 啟動順序（`master_start`）
+
+```text
+shm_create → DB 播種 total_rooms → signalfd / epoll
+  → socketpair(AF_UNIX, SOCK_SEQPACKET) = {tx, rx}
+  → fork Writer：
+        子：關 tx、listen_fd、signal_fd、epfd；自己 db_open(MASTER_DB_PATH)；
+            writer_init(rx, db, 預設) → writer_run → _exit
+        父：關 rx
+  → fork Worker × N：子行程繼承 tx，DispatchCtx.writer_fd = tx
+  → 父關自己的 tx（Master 從不投遞訊息）
+```
+
+- **Writer 先於 Worker fork**：Worker 才能繼承 `tx`；Writer 不會繼承任何 Worker UDS。
+- **Writer 的 DB 連線在子行程內開**：SQLite 連線不可跨 fork 持有（與 Worker 同理）。
+- **信號**：SIGINT / SIGTERM 在 fork 前已被 Master 封鎖，子行程繼承該遮罩。終端機 Ctrl+C
+  會送給整個行程群組，Writer 與 Worker 因此不會在排空前被信號殺掉；它們只在 EOF 時退出。
+- `Master` 新增 `writer_pid`（未 fork 為 -1）與 `writer_fd`（Master 持有的 `tx`，
+  fork 完 Worker 後關閉，為 -1）。
+
+### 8.2 關閉順序（`master_stop`，必須如此）
+
+1. 關各 Worker 的 UDS master 端 → Worker 因 EOF 退出 → 它們持有的 `tx` 隨之關閉。
+2. `waitpid` 回收全部 Worker。
+3. 若 Master 仍持有 `tx`（啟動中途失敗的路徑）則關閉。
+4. 此時**所有寫端都已關閉**，Writer 的 `recv` 回 0 → flush 殘批 → 退出；
+   Master 阻塞 `waitpid(writer_pid)`（與 Worker 一致：卡死要暴露，不以逾時掩蓋）。
+
+因此 graceful shutdown 時，已被 ACK 的訊息一定會落盤（server.md §6：Writer 退出前需 flush）。
+
+### 8.3 取捨與已知限制
+
+- **Writer 起不來**（例如 DB 打不開）：子行程 `_exit(2)`，Master 不監看。之後 Worker 的
+  `writer_send` 因對端已關閉回 `WRITER_ERR_IO`，使用者會收到 `INTERNAL_ERROR` 的 ACK，
+  問題可見而不是默默丟訊息。Writer 重生（類似 Worker 事件③）不在本單位。
+- **Writer 中途死亡**：同上，之後的發訊息都回 `INTERNAL_ERROR`，直到重啟。
+- **佇列容量**：沿用 kernel 預設 socket 緩衝，未調 `SO_SNDBUF`；`chat-bench` 掃參時再定。
+
+### 8.4 實做狀態（6c-2）
+
+`master.c` 已 fork Writer 並把送端交給 Worker（`start_writer()`），`master_stop()` 依 §8.2
+順序回收。測試：
+
+- `tests/test_master.c::test_writer_forked_and_reaped`：`master_start` 後 `writer_pid > 0`、
+  `writer_fd == -1`、行程存活；`master_stop` 後已回收（`kill(pid, 0)` 回 `ESRCH`）。
+- `tests/test_server_main.c::test_e2e_messages_persisted`（黑箱，真 TCP）：兩個 client 註冊
+  登入、建房加入、alice 發兩則訊息、bob 即時收到 push；**SIGTERM 後不等待**，server 退出
+  就必須能從 DB 讀回兩則訊息（順序、發送者名稱、時間戳正確）。這同時驗證了「排空後才退出」。
+
+另外手動驗證：對 Master 送 `kill -9`，其 2 個 Worker 與 Writer 在 1 秒內全部退出，沒有孤兒
+行程（Worker 因 UDS EOF 退出 → 送端全關 → Writer 見 EOF 排空退出）。
+
+與設計落差：無。`test_server_main` 現在連結 `server_db.o` 與 vendored sqlite 以讀回資料
+（見 server_main.md §5）。完整 `make test` 全綠；`test_server_main` 12 次、`test_master`
+8 次、`test_worker` 15 次連跑皆 0 失敗。

@@ -83,8 +83,8 @@ $(BUILD_DIR)/chat-server: server/src/main.c $(SERVER_TEST_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(SERVER_TEST_OBJS) $(LDFLAGS) $(SERVER_TEST_LDLIBS) -o $@
 
 # Black-box integration test: execs the real binary, links only libchatnet.
-$(BUILD_DIR)/test_server_main: tests/test_server_main.c $(BUILD_DIR)/chat-server $(LIB_NAME) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_server_main: tests/test_server_main.c $(BUILD_DIR)/chat-server $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) $(LDFLAGS) -lcrypt -lm -ldl -o $@
 
 test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_protocol

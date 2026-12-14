@@ -214,6 +214,30 @@ static void test_total_rooms_seeded_from_db(void) {
     rm_chat_db();
 }
 
+/* --- Writer process: forked at start, reaped at stop (docs/writer.md 8) --- */
+
+static void test_writer_forked_and_reaped(void) {
+    shm_destroy(MASTER_SHM_NAME);
+    rm_chat_db();
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, 2, 100, &m) == 0);
+    assert(m.writer_pid > 0);
+    assert(m.writer_fd == -1); /* Master gave up its send end after forking */
+
+    pid_t wpid = m.writer_pid;
+    assert(kill(wpid, 0) == 0); /* alive, blocked waiting for messages */
+    int status = 0;
+    assert(waitpid(wpid, &status, WNOHANG) == 0);
+
+    master_stop(&m);
+
+    /* reaped: the pid no longer exists as our child, exit was clean */
+    assert(m.writer_pid == -1);
+    assert(kill(wpid, 0) != 0 && errno == ESRCH);
+    rm_chat_db();
+}
+
 /* --- slice 5: master_start forks n_workers children; master_stop reaps them --- */
 
 static void test_fork_workers_and_reap_on_stop(void) {
@@ -441,6 +465,7 @@ int main(void) {
     test_sigint_shuts_down_and_releases_fds();
     test_shm_region_lifecycle();
     test_total_rooms_seeded_from_db();
+    test_writer_forked_and_reaped();
     test_fork_workers_and_reap_on_stop();
     test_zero_workers_means_sysconf_count();
     test_stop_reaps_dead_worker();

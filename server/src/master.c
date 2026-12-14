@@ -6,6 +6,7 @@
 #include "worker.h"
 #include "ipc.h"
 #include "db.h"
+#include "writer.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -50,6 +51,45 @@ static int master_any_alive(const Master *m) {
     return 0;
 }
 
+/* Fork the Writer process and create the Worker-shared message queue
+ * (docs/writer.md §8.1). Must run before the Workers are forked so they
+ * inherit the send end. On success out->writer_pid / out->writer_fd are set
+ * and the parent has closed its copy of the receive end. */
+static int start_writer(Master *out) {
+    int wq[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, wq) < 0) {
+        return -errno;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        close(wq[0]);
+        close(wq[1]);
+        return -err;
+    }
+    if (pid == 0) {
+        /* Child: keep only the receive end; drop everything the Master owns. */
+        close(wq[0]);
+        close(out->listen_fd);
+        close(out->signal_fd);
+        close(out->epfd);
+
+        Db *wdb = NULL; /* a sqlite connection must be opened after fork */
+        if (db_open(MASTER_DB_PATH, &wdb) != DB_OK) _exit(2);
+        Writer w;
+        if (writer_init(&w, wq[1], wdb, 0, 0) != WRITER_OK) _exit(2);
+        int rc = writer_run(&w); /* returns once every sender has closed */
+        db_close(wdb);
+        _exit(rc == WRITER_OK ? 0 : 3);
+    }
+
+    close(wq[1]);
+    out->writer_pid = pid;
+    out->writer_fd = wq[0];
+    return 0;
+}
+
 int master_start(const char *host, uint16_t port, int n_workers,
                  int per_worker_cap, Master *out) {
     out->listen_fd = -1;
@@ -67,6 +107,8 @@ int master_start(const char *host, uint16_t port, int n_workers,
     out->listen_paused = 0;
     out->uds_rx = NULL;
     out->uds_rxlen = NULL;
+    out->writer_pid = -1;
+    out->writer_fd = -1;
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) return -errno;
@@ -177,6 +219,13 @@ int master_start(const char *host, uint16_t port, int n_workers,
      * the child keeps the other end and runs the worker loop. The master
      * ends join the epoll set here: master_run reads close notifications
      * (event ②) and worker-death EOF (event ③) from them. */
+    /* Writer first: the Workers forked below inherit the queue's send end. */
+    int wrc = start_writer(out);
+    if (wrc < 0) {
+        master_stop(out);
+        return wrc;
+    }
+
     int n = n_workers;
     if (n <= 0) {
         long auto_n = sysconf(_SC_NPROCESSORS_ONLN);
@@ -251,7 +300,7 @@ int master_start(const char *host, uint16_t port, int n_workers,
                 Worker w;
                 DispatchCtx ctx;
                 ctx.client_fd = -1;
-                ctx.writer_fd = -1;
+                ctx.writer_fd = out->writer_fd; /* inherited send end */
                 ctx.db = wdb;
                 ctx.shm = wshm;
                 ctx.sessions = &w.sessions; /* worker_start validates */
@@ -278,6 +327,14 @@ int master_start(const char *host, uint16_t port, int n_workers,
                 return -err;
             }
         }
+    }
+
+    /* Every Worker holds its own copy of the send end; the Master never
+     * sends, and keeping its copy would stop the Writer from ever seeing
+     * EOF at shutdown. */
+    if (out->writer_fd >= 0) {
+        close(out->writer_fd);
+        out->writer_fd = -1;
     }
 
     return 0;
@@ -507,6 +564,20 @@ void master_stop(Master *m) {
         m->n_workers = 0;
         m->rr_next = 0;
         m->listen_paused = 0;
+    }
+    /* Writer last (docs/writer.md §8.2): once the Workers are reaped every
+     * send end is closed, so the Writer sees EOF, drains its batch and
+     * exits. Blocking waitpid on purpose: a stuck Writer must surface. */
+    if (m->writer_fd >= 0) {
+        close(m->writer_fd);
+        m->writer_fd = -1;
+    }
+    if (m->writer_pid > 0) {
+        int rc;
+        do {
+            rc = waitpid(m->writer_pid, NULL, 0);
+        } while (rc < 0 && errno == EINTR);
+        m->writer_pid = -1;
     }
     if (m->shm != NULL) {
         shm_detach(m->shm);

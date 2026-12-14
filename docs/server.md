@@ -51,6 +51,10 @@ fork 前已關閉（SQLite 連線不可跨 fork 持有），Master 執行期仍�
 失敗（DB 開不了）讓 `master_start` 回 `-EIO`，因為 Worker 也會因同一原因無法
 啟動。伺服器重啟後 `OP_SERVER_INFO_RESP.total_rooms` 因此與 DB 一致。
 
+**Writer 行程（feat/server 6c-2）**：`master_start()` 在 fork Worker 之前先 fork Writer，
+並建立 Worker 共用的 `SOCK_SEQPACKET` 佇列；`master_stop()` 先回收 Worker、再讓 Writer
+見 EOF 排空後回收。fork／關閉順序與限制見 [writer.md](writer.md) §8。
+
 **實做狀態**：`server/src/master.c` 已提供 `master_start()` / `master_pick_worker()` /
 `master_run()` / `master_stop()`（`tests/test_master.c`）：listen socket、`signalfd(SIGINT|SIGTERM)` +
 epoll 迴圈、收 signal 後 graceful shutdown（退場前 drain signalfd：Linux 在 close 時會把未讀

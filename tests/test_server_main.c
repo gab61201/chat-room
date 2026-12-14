@@ -3,10 +3,12 @@
 
 /* Black-box integration test for chat-server (docs/server_main.md §4):
  * fork + execv the real binary, speak the real wire protocol over TCP,
- * then signal it. No server objects are linked into this test, so
- * master_run's signalfd behaviour never pollutes the test process. */
+ * then signal it. No master/worker objects are linked into this test, so
+ * master_run's signalfd behaviour never pollutes the test process. The db
+ * module is linked only to read back what the server persisted. */
 
 #include "net.h"
+#include "db.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -220,12 +222,145 @@ static void test_e2e_register_login_shutdown(void) {
     rm_db();
 }
 
+/* --- slice 3: a sent message is persisted by the Writer (6c-2) --- */
+
+static uint32_t rd_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static int connect_to(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    assert(connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+    return fd;
+}
+
+/* register + login over fd; returns the user id */
+static uint32_t sign_in(int fd, const char *account) {
+    PacketHeader hdr;
+    uint8_t resp[256], payload[256];
+    uint32_t n = 0;
+    n += put_str(payload + n, account);
+    n += put_str(payload + n, "pw-123");
+    n += put_str(payload + n, account);
+    send_pkt(fd, OP_REGISTER_REQ, 1, payload, n);
+    recv_response(fd, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_REGISTER_RESP && rd_u16(resp) == 0);
+
+    n = 0;
+    n += put_str(payload + n, account);
+    n += put_str(payload + n, "pw-123");
+    send_pkt(fd, OP_LOGIN_REQ, 2, payload, n);
+    recv_response(fd, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_LOGIN_RESP && rd_u16(resp) == 0);
+    return rd_u32(resp + 2);
+}
+
+static void join_room(int fd, uint32_t room_id, uint16_t seq) {
+    PacketHeader hdr;
+    uint8_t resp[64], payload[16];
+    payload[0] = (uint8_t)(room_id >> 24);
+    payload[1] = (uint8_t)(room_id >> 16);
+    payload[2] = (uint8_t)(room_id >> 8);
+    payload[3] = (uint8_t)(room_id & 0xFF);
+    uint32_t n = 4 + put_str(payload + 4, "");
+    send_pkt(fd, OP_ROOM_JOIN_REQ, seq, payload, n);
+    recv_response(fd, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ROOM_JOIN_RESP && rd_u16(resp) == 0);
+}
+
+static void send_text(int fd, uint32_t room_id, uint16_t seq,
+                      const char *text) {
+    PacketHeader hdr;
+    uint8_t resp[64], payload[256];
+    payload[0] = (uint8_t)(room_id >> 24);
+    payload[1] = (uint8_t)(room_id >> 16);
+    payload[2] = (uint8_t)(room_id >> 8);
+    payload[3] = (uint8_t)(room_id & 0xFF);
+    uint32_t n = 4 + put_str(payload + 4, text);
+    send_pkt(fd, OP_MSG_SEND, seq, payload, n);
+    recv_response(fd, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_MSG_ACK && rd_u16(resp) == 0);
+}
+
+static void test_e2e_messages_persisted(void) {
+    rm_db();
+    clear_shm();
+
+    char port_str[8];
+    snprintf(port_str, sizeof(port_str), "%u", TEST_PORT);
+    char *argv[] = {(char *)SERVER_BIN, (char *)"-p", port_str,
+                    (char *)"-w", (char *)"1", NULL};
+    pid_t pid = spawn_server(argv);
+
+    int a = wait_listening(TEST_PORT);
+    assert(a >= 0);
+    int b = connect_to(TEST_PORT);
+    sign_in(a, "alice");
+    sign_in(b, "bob");
+
+    /* alice creates a public room; both join */
+    PacketHeader hdr;
+    uint8_t resp[64], payload[256];
+    uint32_t n = 0;
+    n += put_str(payload + n, "lobby");
+    payload[n++] = 0;
+    n += put_str(payload + n, "");
+    send_pkt(a, OP_ROOM_CREATE_REQ, 3, payload, n);
+    recv_response(a, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ROOM_CREATE_RESP && rd_u16(resp) == 0);
+    uint32_t room = rd_u32(resp + 2);
+    join_room(a, room, 4);
+    join_room(b, room, 3);
+
+    /* alice talks; bob hears it live */
+    send_text(a, room, 5, "persist-1");
+    uint8_t push[256];
+    recv_response(b, &hdr, push, sizeof(push));
+    assert(hdr.opcode == OP_MSG_PUSH && hdr.seq == 0);
+    send_text(a, room, 6, "persist-2");
+    recv_response(b, &hdr, push, sizeof(push));
+    assert(hdr.opcode == OP_MSG_PUSH);
+
+    close(a);
+    close(b);
+
+    /* graceful shutdown must drain the Writer: no sleeping for its flush
+     * window, the messages have to be on disk once the server has exited */
+    assert(kill(pid, SIGTERM) == 0);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    g_child = -1;
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    Db *db = NULL;
+    assert(db_open("./build/chat.db", &db) == DB_OK);
+    static DbHistoryMsg hist[DB_HISTORY_MAX];
+    size_t count = 0;
+    assert(db_load_history(db, room, 50, hist, &count) == DB_OK);
+    assert(count == 2);
+    assert(strcmp(hist[0].content, "persist-1") == 0);
+    assert(strcmp(hist[0].sender_name, "alice") == 0);
+    assert(strcmp(hist[1].content, "persist-2") == 0);
+    assert(hist[0].server_ts_ms <= hist[1].server_ts_ms);
+    db_close(db);
+
+    shm_gone();
+    rm_db();
+}
+
 int main(void) {
     atexit(cleanup_child);
     clear_shm(); /* stale state from a crashed run */
     test_bad_args_exit_2();
     test_missing_port_value_exit_2();
     test_e2e_register_login_shutdown();
+    test_e2e_messages_persisted();
 
     printf("test_server_main: all tests passed\n");
     return 0;

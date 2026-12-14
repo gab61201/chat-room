@@ -38,6 +38,11 @@ typedef struct {
     int listen_paused;          /* listen_fd removed from epoll: all workers at cap */
     unsigned char *uds_rx;      /* n_workers * MASTER_UDS_RX_CAP bytes */
     size_t *uds_rxlen;          /* n_workers: unread bytes per Worker UDS */
+
+    /* --- Writer process (docs/writer.md §8) --- */
+    pid_t writer_pid;           /* -1 when no Writer was forked */
+    int writer_fd;              /* Master's copy of the queue send end; closed
+                                 * once every Worker is forked; -1 otherwise */
 } Master;
 
 /* Creates the listen socket (SO_REUSEADDR), the shared-memory region
