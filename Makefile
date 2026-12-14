@@ -11,15 +11,15 @@ TP_CFLAGS := -std=c11 -O2
 COMMON_SRCS := common/src/protocol.c common/src/net.c common/src/log.c
 COMMON_OBJS := $(patsubst common/src/%.c,$(BUILD_DIR)/common_%.o,$(COMMON_SRCS))
 
-SERVER_SRCS := server/src/shm.c server/src/master.c server/src/worker.c server/src/session.c server/src/db.c server/src/dispatch.c
+SERVER_SRCS := server/src/shm.c server/src/master.c server/src/worker.c server/src/session.c server/src/db.c server/src/dispatch.c server/src/writer.c
 SERVER_OBJS := $(patsubst server/src/%.c,$(BUILD_DIR)/server_%.o,$(SERVER_SRCS))
 # Full dependency closure for tests linking master/worker objects: master
 # and worker now pull in db, dispatch, session, vendored sqlite and
 # libchatnet (net/protocol).
-SERVER_TEST_OBJS := $(BUILD_DIR)/server_master.o $(BUILD_DIR)/server_worker.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME)
+SERVER_TEST_OBJS := $(BUILD_DIR)/server_master.o $(BUILD_DIR)/server_worker.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/server_writer.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME)
 SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_server_main
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_writer $(BUILD_DIR)/test_server_main
 
 .PHONY: all test clean
 
@@ -67,6 +67,10 @@ $(BUILD_DIR)/test_db: tests/test_db.c $(BUILD_DIR)/server_db.o $(BUILD_DIR)/thir
 $(BUILD_DIR)/test_dispatch: tests/test_dispatch.c $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) $(LDFLAGS) -lcrypt -lm -ldl -pthread -o $@
 
+# Writer loop: needs the db module and vendored sqlite; threads in the test.
+$(BUILD_DIR)/test_writer: tests/test_writer.c $(BUILD_DIR)/server_writer.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_writer.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) $(LDFLAGS) -lcrypt -lm -ldl -pthread -o $@
+
 # The chat-server binary: master + worker + dispatch + db + vendored sqlite.
 $(BUILD_DIR)/chat-server: server/src/main.c $(SERVER_TEST_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(SERVER_TEST_OBJS) $(LDFLAGS) $(SERVER_TEST_LDLIBS) -o $@
@@ -85,6 +89,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_session
 	./$(BUILD_DIR)/test_db
 	./$(BUILD_DIR)/test_dispatch
+	./$(BUILD_DIR)/test_writer
 	./$(BUILD_DIR)/test_server_main
 
 clean:

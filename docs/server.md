@@ -358,6 +358,10 @@ UDS fd 確實成為瓶頸再改；現在就上 C 的 N² mesh 屬於過度設計
 - Writer 收集佇列，湊滿 **N 則**或等滿 **T 毫秒**（先到先算）後，以單一交易
   `BEGIN; INSERT × batch; COMMIT`，一次 fsync 吞一批。
 
+> **實做（feat/server 6b）**：Writer 迴圈與 IPC 形式（單一共用
+> `SOCK_SEQPACKET` socketpair）見 [writer.md](writer.md)。佇列上限實際由 socket 緩衝
+> （位元組）決定，不是 10,000 則；Writer 退出策略定案為「清空佇列才退出」（§7 #6）。
+
 ### 5.3 參數（預設值，實做時可調）
 
 | 參數 | 預設 | 說明 |
@@ -413,7 +417,7 @@ UDS fd 確實成為瓶頸再改；現在就上 C 的 N² mesh 屬於過度設計
 | 3 | Worker 數 N 與每 Worker 連線上限 | §1 / §2.4 | **已定案**：N = CPU 核心數（可由啟動參數覆蓋）；per_worker_cap = `min(4096, RLIMIT_NOFILE − 32)`，4096 為 bench 前安全值，最終值待 `chat-bench` 扫参复核（見 §2.5） |
 | 4 | 心跳參數最終值 | §3.3 | 30 s / 2 次為預設，需配合 `chat-bench` 的 idle 場景驗證 |
 | 5 | 死連線是否廣播「某某離線」 | §3.3 | 預設不廣播；若產品要求實時成員數則需改 |
-| 6 | Writer 退出時的 flush 策略 | §6 | 需定是「清空佇列才退出」還是「限時 flush」 |
+| 6 | Writer 退出時的 flush 策略 | §6 | **已定案**：清空佇列才退出（EOF 後 flush 殘批再回傳，見 writer.md §5） |
 | 7 | 封鎖表的封鎖時長與解鎖方式 | §4.1 | **已定案**：以 account id 為 key，封鎖 60 秒後由 `shm_is_blocked` 惰性清除（見 [shm.md](shm.md) §4） |
 | 8 | SQLite 的 `synchronous` 模式 | §5.4 | `NORMAL` 與 `FULL` 的 durability / 吞吐取捨待實測決定 |
 | 9 | 派工選擇規則 | §2.6 | **已定案**：least-assigned（挑 `assigned[i]` 最小 + 輪詢指標 tie-break）；冷啟動等價純輪詢，配額檢查退化為 `min >= cap` |
