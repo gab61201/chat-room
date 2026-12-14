@@ -176,6 +176,21 @@ static int recv_response(int fd, PacketHeader *hdr, uint8_t *payload,
     }
 }
 
+/* Like recv_response, but never answers a PING. For connections the Worker
+ * is about to hang up (garbage input): a PONG sent after the Worker has
+ * closed would hit a dead socket (EPIPE) or trigger an RST that turns the
+ * final EOF read into ECONNRESET. */
+static int recv_response_quiet(int fd, PacketHeader *hdr, uint8_t *payload,
+                               size_t cap) {
+    for (;;) {
+        int n = net_recv_packet(fd, hdr, payload, cap);
+        assert(n >= 0);
+        if (hdr->opcode != OP_PING) {
+            return n;
+        }
+    }
+}
+
 /* --- in-process worker (pthread) for business-path tests --- */
 
 typedef struct {
@@ -315,7 +330,7 @@ static void test_garbage_header_proto_err_then_notify(void) {
      * Skip the immediate first probe if it races ahead. */
     PacketHeader hdr;
     uint8_t resp[256];
-    int n = recv_response(client[1], &hdr, resp, sizeof(resp));
+    int n = recv_response_quiet(client[1], &hdr, resp, sizeof(resp));
     assert(n > 0 || hdr.opcode == OP_ERROR_RESP);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(hdr.seq == 0);
@@ -470,7 +485,7 @@ static void test_garbage_e2e(void) {
 
     PacketHeader hdr;
     uint8_t resp[256];
-    int got = recv_response(client[1], &hdr, resp, sizeof(resp));
+    int got = recv_response_quiet(client[1], &hdr, resp, sizeof(resp));
     assert(got > 0);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(rd_u16(resp) == 1); /* PROTO_ERR */
