@@ -189,3 +189,20 @@ shm_create → DB 播種 total_rooms → signalfd / epoll
 與設計落差：無。`test_server_main` 現在連結 `server_db.o` 與 vendored sqlite 以讀回資料
 （見 server_main.md §5）。完整 `make test` 全綠；`test_server_main` 12 次、`test_master`
 8 次、`test_worker` 15 次連跑皆 0 失敗。
+
+## 9. Graceful shutdown 的保證與驗證（單位 9）
+
+**保證**：`master_stop()` 回傳（`chat-server` 以 0 退出）時，**所有已回 `OP_MSG_ACK(OK)`
+的訊息都已 commit**。理由：ACK 在 `writer_send()` 成功之後才送（dispatch.md §3.12）；
+訊息一旦在佇列裡，Writer 在 EOF 之前不會退出，且 EOF 之後仍會把佇列讀到空（`recv`
+回 0 才代表空且無寫端）、flush 殘批後才回傳（§5）。
+
+**邊界**：
+- 退出順序依賴「所有送端關閉」。任何一個持有送端的行程沒退出，Writer 就不會結束，
+  Master 會卡在 `waitpid`——這是刻意的，卡住要被看見。
+- `kill -9` 或機器崩潰不在保證內，會遺失最多一個 flush 窗口（server.md §5.3）。
+- 佇列滿時 `OP_ERROR_RESP(QUEUE_FULL)` 的訊息沒有 ACK，也不落盤，client 可重送。
+
+**測試**（`test_server_main::test_e2e_shutdown_drains_queue`，黑箱）：連續送 450 則
+訊息（超過一批 100 則，且尾端 50 則停在未滿批的 flush 窗口內），每則收到 ACK 才算數，**最後一個 ACK 後立刻 SIGTERM**，
+server 退出後直接以 sqlite 計數：落盤筆數必須等於 ACK 筆數。

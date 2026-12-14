@@ -402,6 +402,10 @@ UDS fd 確實成為瓶頸再改；現在就上 C 的 N² mesh 屬於過度設計
 - **Graceful Shutdown**：Master 攔截 `SIGINT` / `SIGTERM`，停止接收新連線、通知 Worker
   關閉退出、`waitpid()` 回收子行程並 `shm_unlink()` 釋放 IPC 資源。
   Writer 退出前需把佇列殘留訊息 flush 完，否則丟掉一整個 crash window。
+  **已實做**（writer.md §8.2、§9）：順序為 Worker 全數回收 → 送端全關 → Writer 見 EOF
+  排空佇列（不限批次數與時間）→ 退出，Master 阻塞回收它；因此任何已被 ACK 的訊息在
+  graceful shutdown 後都在 DB 裡。ACK 前尚在 Worker 內、未入佇列的訊息不在保證內
+  （client 沒收到 ACK，視為失敗）。
 - **Keep-Alive / Heartbeat**：server 主動送 `OP_PING`、client 回 `OP_PONG`，超時清理
   session（§3.3）；client 側另有 idle 讀超時（§3.4）。
 - **Timeout Handling**：`net_set_timeout()` 提供 `SO_RCVTIMEO` / `SO_SNDTIMEO`，避免慢速

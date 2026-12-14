@@ -9,6 +9,7 @@
 
 #include "net.h"
 #include "db.h"
+#include "sqlite3.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -435,6 +436,84 @@ static void test_e2e_cross_worker_broadcast(void) {
     rm_db();
 }
 
+/* --- slice 5: shutdown drains the Writer queue (docs/writer.md 9) --- */
+
+static void test_e2e_shutdown_drains_queue(void) {
+    rm_db();
+    clear_shm();
+
+    char port_str[8];
+    snprintf(port_str, sizeof(port_str), "%u", TEST_PORT);
+    char *argv[] = {(char *)SERVER_BIN, (char *)"-p", port_str,
+                    (char *)"-w", (char *)"1", NULL};
+    pid_t pid = spawn_server(argv);
+
+    int c = wait_listening(TEST_PORT);
+    assert(c >= 0);
+    struct timeval tmo = {5, 0};
+    assert(setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof(tmo)) == 0);
+    sign_in(c, "carol");
+
+    PacketHeader hdr;
+    uint8_t resp[64], payload[256];
+    uint32_t n = 0;
+    n += put_str(payload + n, "bulk");
+    payload[n++] = 0;
+    n += put_str(payload + n, "");
+    send_pkt(c, OP_ROOM_CREATE_REQ, 3, payload, n);
+    recv_response(c, &hdr, resp, sizeof(resp));
+    assert(hdr.opcode == OP_ROOM_CREATE_RESP && rd_u16(resp) == 0);
+    uint32_t room = rd_u32(resp + 2);
+    join_room(c, room, 4);
+
+    /* Far more than one Writer batch (100). A full queue answers
+     * ERROR_RESP(QUEUE_FULL) instead of an ACK; only ACKed messages count. */
+    char text[160];
+    memset(text, 'z', sizeof(text));
+    uint32_t acked = 0;
+    for (uint32_t i = 0; i < 450; i++) {
+        payload[0] = (uint8_t)(room >> 24);
+        payload[1] = (uint8_t)(room >> 16);
+        payload[2] = (uint8_t)(room >> 8);
+        payload[3] = (uint8_t)room;
+        snprintf(text, sizeof(text), "bulk-%u", i);
+        text[strlen(text)] = 'z'; /* keep ~160 B of content */
+        text[sizeof(text) - 1] = '\0';
+        uint32_t m = 4 + put_str(payload + 4, text);
+        send_pkt(c, OP_MSG_SEND, (uint16_t)(10 + i), payload, m);
+        recv_response(c, &hdr, resp, sizeof(resp));
+        if (hdr.opcode == OP_MSG_ACK) {
+            assert(rd_u16(resp) == 0);
+            acked++;
+        } else {
+            assert(hdr.opcode == OP_ERROR_RESP && rd_u16(resp) == 3);
+        }
+    }
+    assert(acked > 100 && acked % 100 != 0); /* >1 batch, partial tail pending */
+
+    /* no waiting for the 50 ms flush window: shut down right away */
+    assert(kill(pid, SIGTERM) == 0);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    g_child = -1;
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(c);
+
+    sqlite3 *raw = NULL;
+    assert(sqlite3_open_v2("./build/chat.db", &raw, SQLITE_OPEN_READONLY,
+                           NULL) == SQLITE_OK);
+    sqlite3_stmt *st = NULL;
+    assert(sqlite3_prepare_v2(raw, "SELECT COUNT(*) FROM messages", -1, &st,
+                              NULL) == SQLITE_OK);
+    assert(sqlite3_step(st) == SQLITE_ROW);
+    assert((uint32_t)sqlite3_column_int(st, 0) == acked);
+    sqlite3_finalize(st);
+    sqlite3_close(raw);
+
+    shm_gone();
+    rm_db();
+}
+
 int main(void) {
     atexit(cleanup_child);
     clear_shm(); /* stale state from a crashed run */
@@ -443,6 +522,7 @@ int main(void) {
     test_e2e_register_login_shutdown();
     test_e2e_messages_persisted();
     test_e2e_cross_worker_broadcast();
+    test_e2e_shutdown_drains_queue();
 
     printf("test_server_main: all tests passed\n");
     return 0;
