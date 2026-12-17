@@ -25,13 +25,13 @@
 ## 2. 命令列介面
 
 ```text
-用法：build/chat-room [-h host] [-p port] [-r | -l]
+Usage: build/chat-room [-h host] [-p port] [-r | -l]
 
-  （無 -r/-l）  查詢伺服器狀態（線上人數、聊天室數、總請求數）
-  -r          註冊新帳號
-  -l          登入
-  -h host     伺服器位址（IPv4/IPv6/主機名，預設 127.0.0.1）
-  -p port     伺服器埠（1–65535，預設 8888）
+  (no -r/-l)  Query server status (online users, total rooms, total requests)
+  -r          Register a new account
+  -l          Log in
+  -h host     Server address (IPv4/IPv6/hostname, default 127.0.0.1)
+  -p port     Server port (1-65535, default 8888)
 ```
 
 - 未知選項、缺參值、port 非法、`-r` 與 `-l` 同時出現 → usage 印到 stderr，**exit 2**。
@@ -78,30 +78,30 @@ chat_room_main(argc, argv)：
 
 ```text
 （狀態查詢）
-線上人數：3
-聊天室數：2
-總請求數：12345
+Online users: 3
+Total rooms: 2
+Total requests: 12345
 
 （註冊）
-註冊成功：user_id = 7
+Registration succeeded: user_id = 7
 
 （登入，stdin 或 stdout 不是終端機時）
-登入成功：Alice（user_id = 7）
+Login succeeded: Alice (user_id = 7)
 ```
 
 業務失敗時，stderr 印出對應 packet.md §4.8 的說明：
 
 | status | 訊息 |
 |---|---|
-| 1 `INVALID_CREDENTIALS` | 帳號或密碼錯誤 |
-| 2 `ACCOUNT_EXISTS` | 帳號已被使用 |
-| 3 `ACCOUNT_BLOCKED` | 帳號因連續登入失敗暫時封鎖，請稍後再試 |
-| 9 `INVALID_INPUT` | 輸入格式不正確 |
-| 10 `INTERNAL_ERROR` | 伺服器內部錯誤 |
-| 其他 | 失敗（status = N） |
+| 1 `INVALID_CREDENTIALS` | Invalid account or password |
+| 2 `ACCOUNT_EXISTS` | Account already exists |
+| 3 `ACCOUNT_BLOCKED` | Account temporarily locked due to too many failed logins; please try again later |
+| 9 `INVALID_INPUT` | Invalid input format |
+| 10 `INTERNAL_ERROR` | Internal server error |
+| 其他 | Failed (status = N) |
 
 連線或協定錯誤時，stderr 印出原因；`CLI_ERR_SERVER` 另外附上 server 給的
-`last_err_code` 與 `last_err_msg`，例如 `伺服器錯誤 5：not implemented`。
+`last_err_code` 與 `last_err_msg`，例如 `Server error 5: not implemented`。
 
 ### 4.1 錯誤訊息
 
@@ -109,21 +109,21 @@ chat_room_main(argc, argv)：
 
 | 情況 | 訊息 |
 |---|---|
-| 讀到 EOF | `輸入未完成：缺少<欄位>` |
-| 超過上限 | `<欄位>過長（上限 N bytes）` |
-| 空白 | `<欄位>不能為空` |
-| 兩次密碼不同 | `兩次輸入的密碼不一致` |
+| 讀到 EOF | `Incomplete input: missing <field>` |
+| 超過上限 | `<field> is too long (max N bytes)` |
+| 空白 | `<field> cannot be empty` |
+| 兩次密碼不同 | `Passwords do not match` |
 
 連線與協定錯誤（stderr，exit 3）：
 
 | `CliError` | 訊息 |
 |---|---|
-| `CLI_ERR_CONNECT` | `無法連線到 host:port` |
-| `CLI_ERR_TIMEOUT` | `等待伺服器回應逾時` |
-| `CLI_ERR_CLOSED` | `伺服器關閉了連線` |
-| `CLI_ERR_PROTO` | `收到無法解析的伺服器回應` |
-| `CLI_ERR_SERVER` | `伺服器錯誤 <code>：<message>` |
-| `CLI_ERR_IO`、其他 | `網路錯誤` |
+| `CLI_ERR_CONNECT` | `Unable to connect to host:port` |
+| `CLI_ERR_TIMEOUT` | `Timed out waiting for server response` |
+| `CLI_ERR_CLOSED` | `Server closed the connection` |
+| `CLI_ERR_PROTO` | `Received malformed server response` |
+| `CLI_ERR_SERVER` | `Server error <code>: <message>` |
+| `CLI_ERR_IO`、其他 | `Network error` |
 
 業務失敗與上表（`CLI_ERR_CONNECT`、`CLI_ERR_SERVER` 以外）的文字來自 `cli_status_text` /
 `cli_error_text`（[client_conn.md](client_conn.md) §5.1），與聊天畫面共用。

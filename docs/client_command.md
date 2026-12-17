@@ -10,15 +10,15 @@
 ## 1. 指令
 
 ```text
-/list [關鍵字]            列出公開聊天室
-/create <房名> [密碼]     建立聊天室（給密碼即為私人房）
-/join <room_id> [密碼]    加入聊天室並切換過去
-/leave                    離開目前的聊天室
-/history [筆數]           重新載入目前聊天室的歷史（1–200，省略為 server 預設 50）
-/help                     顯示指令說明
-/quit                     登出並離開
-其他文字                   發送到目前的聊天室
-//文字                     發送以 / 開頭的文字（去掉一個 /）
+/list [keyword]             List public rooms
+/create <name> [password]   Create a room (providing a password makes it private)
+/join <name> [password]     Join and switch to a room
+/leave                      Leave the current room
+/history [count]            Reload history for the current room (1-200)
+/help                       Show command help
+/quit                       Log out and exit
+<text>                      Send message to the current room
+//<text>                    Send text starting with /
 ```
 
 - 參數以空白（空格、tab）分隔，所以房名、密碼、關鍵字不能含空白。
@@ -36,9 +36,9 @@ typedef enum {
 
 typedef struct {
     CmdKind  kind;
-    char     text[CLI_CONTENT_MAX + 1];     /* SAY：內容；LIST：關鍵字；CREATE：房名 */
+    char     text[CLI_CONTENT_MAX + 1];     /* SAY：內容；LIST：關鍵字；CREATE / JOIN：房名 */
     char     password[CLI_ROOM_PASS_MAX + 1]; /* CREATE / JOIN：密碼，沒給為 "" */
-    uint32_t number;                        /* JOIN：room_id；HISTORY：筆數（0 = 預設） */
+    uint32_t number;                        /* HISTORY：筆數（0 = 預設） */
     char     error[160];                    /* CMD_ERROR：給使用者看的說明 */
 } Command;
 
@@ -54,10 +54,10 @@ const char *cmd_help_text(void);
 | 行尾的 `\n`、`\r` | 先去掉再解析 |
 | 不以 `/` 開頭 | `CMD_SAY`，`text` 為整行原樣內容（不裁切空白） |
 | `//...` | `CMD_SAY`，`text` 去掉開頭一個 `/` |
-| 發言超過 4096 bytes | `CMD_ERROR`：`訊息過長（上限 4096 bytes）` |
-| 未知指令 | `CMD_ERROR`：`未知指令：/xxx（輸入 /help 查看指令）` |
-| 參數個數或格式不對 | `CMD_ERROR`：`用法：<該指令的用法>` |
-| 參數超過長度上限 | `CMD_ERROR`：`<欄位>過長（上限 N bytes）` |
+| 發言超過 4096 bytes | `CMD_ERROR`：`Message is too long (max 4096 bytes)` |
+| 未知指令 | `CMD_ERROR`：`Unknown command: /xxx (type /help for commands)` |
+| 參數個數或格式不對 | `CMD_ERROR`：`Usage: <該指令的用法>` |
+| 參數超過長度上限 | `CMD_ERROR`：`<Field> is too long (max N bytes)` |
 
 參數規則：
 
@@ -65,7 +65,7 @@ const char *cmd_help_text(void);
 |---|---|
 | `/list` | 0 或 1 個參數；關鍵字 ≤ 64 bytes |
 | `/create` | 1 或 2 個參數；房名 ≤ 64、密碼 ≤ 128 bytes |
-| `/join` | 1 或 2 個參數；`room_id` 為 1–4294967295 的十進位整數；密碼 ≤ 128 bytes |
+| `/join` | 1 或 2 個參數；房名 ≤ 64、密碼 ≤ 128 bytes |
 | `/history` | 0 或 1 個參數；1–200 的十進位整數 |
 | `/leave`、`/help`、`/quit` | 沒有參數 |
 
@@ -83,7 +83,7 @@ const char *cmd_help_text(void);
 - **數字**：只接受純十進位數字（不接受正負號、空白或其他字元），長度超過 10 位直接拒絕，
   再檢查範圍，避免 `strtoull` 對 `-1`、`7x` 之類的輸入寬鬆解析。
 - **以空白開頭的行**（例如 ` /list`）視為發言，不是指令。
-- **單一指令超過 4096 bytes** 回 `CMD_ERROR`：`指令過長`。
+- **單一指令超過 4096 bytes** 回 `CMD_ERROR`：`Command is too long`。
 
 ## 4. 測試（`tests/test_command.c`）
 

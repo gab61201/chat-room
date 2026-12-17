@@ -160,15 +160,15 @@ static void log_failure(App *a, int rc) {
         if (t != NULL) {
             applog_append(&a->log, "! %s", t);
         } else {
-            applog_append(&a->log, "! 失敗（status = %d）", rc);
+            applog_append(&a->log, "! Failed (status = %d)", rc);
         }
     } else if (rc == CLI_ERR_SERVER) {
         const CliConn *c = a->link->conn;
-        applog_append(&a->log, "! 伺服器錯誤 %u：%s",
+        applog_append(&a->log, "! Server error %u: %s",
                       (unsigned)c->last_err_code, c->last_err_msg);
     } else {
         const char *t = cli_error_text(rc);
-        applog_append(&a->log, "! %s", t != NULL ? t : "網路錯誤");
+        applog_append(&a->log, "! %s", t != NULL ? t : "Network error");
     }
 }
 
@@ -177,7 +177,7 @@ static void log_failure(App *a, int rc) {
 static void do_say(App *a, const char *text) {
     uint32_t room = atomic_load(&a->room_id);
     if (room == 0) {
-        applog_append(&a->log, "! 尚未加入聊天室，請先 /join <room_id>");
+        applog_append(&a->log, "! Not in a room; use /join <name> first");
         return;
     }
     uint64_t ts = 0;
@@ -205,14 +205,14 @@ static void do_list(App *a, const char *keyword) {
         return;
     }
     if (n == 0) {
-        applog_append(&a->log, "沒有符合的聊天室");
+        applog_append(&a->log, "No matching rooms");
         return;
     }
-    applog_append(&a->log, "聊天室（%zu）：", n);
+    applog_append(&a->log, "Rooms (%zu):", n);
     for (size_t i = 0; i < n; ++i) {
-        applog_append(&a->log, "  #%u %s（%u 人）%s", (unsigned)rooms[i].room_id,
-                      rooms[i].name, (unsigned)rooms[i].member_count,
-                      rooms[i].is_private ? " [私人]" : "");
+        applog_append(&a->log, "  %s (%u members)%s", rooms[i].name,
+                      (unsigned)rooms[i].member_count,
+                      rooms[i].is_private ? " [private]" : "");
     }
 }
 
@@ -223,8 +223,8 @@ static void do_create(App *a, const char *name, const char *password) {
         log_failure(a, rc);
         return;
     }
-    applog_append(&a->log, "已建立聊天室 #%u %s，輸入 /join %u 加入",
-                  (unsigned)id, name, (unsigned)id);
+    applog_append(&a->log, "Created room %s; type /join %s to join",
+                  name, name);
 }
 
 static void do_history(App *a, uint32_t room, uint32_t limit) {
@@ -238,7 +238,7 @@ static void do_history(App *a, uint32_t room, uint32_t limit) {
     if (rc != 0) {
         log_failure(a, rc);
     } else {
-        applog_append(&a->log, "── #%u 最近 %zu 則訊息 ──", (unsigned)room, n);
+        applog_append(&a->log, "── %s last %zu messages ──", a->room_name, n);
         for (size_t i = 0; i < n; ++i) {
             log_message(a, &msgs[i], 0);
         }
@@ -246,35 +246,56 @@ static void do_history(App *a, uint32_t room, uint32_t limit) {
     free(msgs);
 }
 
-static void do_join(App *a, uint32_t room, const char *password) {
+static void do_join(App *a, const char *name, const char *password) {
+    CliRoom rooms[LIST_MAX];
+    size_t n = 0;
+    int rc = cli_room_list(a->link, name, rooms, LIST_MAX, &n);
+    if (rc != 0) {
+        log_failure(a, rc);
+        return;
+    }
+    uint32_t room = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (strcmp(rooms[i].name, name) == 0) {
+            room = rooms[i].room_id;
+            break;
+        }
+    }
+    if (room == 0) {
+        log_failure(a, 5); /* STATUS_ROOM_NOT_FOUND */
+        return;
+    }
     uint32_t members = 0;
-    int rc = cli_room_join(a->link, room, password, &members);
+    rc = cli_room_join(a->link, room, password, &members);
     if (rc != 0) {
         log_failure(a, rc); /* still in the previous room */
         return;
     }
     /* Joined first, so a failed join never leaves us roomless. */
     uint32_t prev = atomic_exchange(&a->room_id, room);
+    snprintf(a->room_name, sizeof a->room_name, "%.*s", CLI_ROOM_NAME_MAX, name);
     if (prev != 0 && prev != room) {
         cli_room_leave(a->link, prev);
     }
-    applog_append(&a->log, "已加入 #%u（%u 人）", (unsigned)room,
-                  (unsigned)members);
+    applog_append(&a->log, "Joined %s (%u members)", name, (unsigned)members);
     do_history(a, room, JOIN_HISTORY);
 }
 
 static void do_leave(App *a) {
     uint32_t room = atomic_exchange(&a->room_id, 0);
     if (room == 0) {
-        applog_append(&a->log, "! 目前不在任何聊天室");
+        applog_append(&a->log, "! Not in any room");
         return;
     }
+    char prev_name[CLI_ROOM_NAME_MAX + 1];
+    snprintf(prev_name, sizeof prev_name, "%s", a->room_name);
+    a->room_name[0] = '\0';
     int rc = cli_room_leave(a->link, room);
     if (rc != CLI_OK) {
         log_failure(a, rc);
         return;
     }
-    applog_append(&a->log, "已離開 #%u", (unsigned)room);
+    applog_append(&a->log, "Left %s", prev_name);
 }
 
 void app_submit(App *a, const char *line) {
@@ -296,7 +317,7 @@ void app_submit(App *a, const char *line) {
         do_create(a, cmd.text, cmd.password);
         break;
     case CMD_JOIN:
-        do_join(a, cmd.number, cmd.password);
+        do_join(a, cmd.text, cmd.password);
         break;
     case CMD_LEAVE:
         do_leave(a);
@@ -304,7 +325,7 @@ void app_submit(App *a, const char *line) {
     case CMD_HISTORY: {
         uint32_t room = atomic_load(&a->room_id);
         if (room == 0) {
-            applog_append(&a->log, "! 目前不在任何聊天室");
+            applog_append(&a->log, "! Not in any room");
         } else {
             do_history(a, room, cmd.number);
         }
@@ -331,16 +352,16 @@ static void on_push(void *ctx, uint16_t op, const uint8_t *p, uint32_t len) {
         if (cli_parse_push(p, len, m) == CLI_OK) {
             log_message(a, m, m->room_id != atomic_load(&a->room_id));
         } else {
-            applog_append(&a->log, "! 收到無法解析的推播");
+            applog_append(&a->log, "! Received malformed push message");
         }
         free(m);
     } else if (op == OP_ERROR_RESP) {
         uint16_t code = 0;
         char msg[257];
         if (cli_parse_error(p, len, &code, msg, sizeof msg) == CLI_OK) {
-            applog_append(&a->log, "! 伺服器錯誤 %u：%s", (unsigned)code, msg);
+            applog_append(&a->log, "! Server error %u: %s", (unsigned)code, msg);
         } else {
-            applog_append(&a->log, "! 伺服器錯誤");
+            applog_append(&a->log, "! Server error");
         }
     }
 }
@@ -349,7 +370,8 @@ static void on_disconnect(void *ctx, int reason) {
     App *a = ctx;
     atomic_store(&a->disconnected, reason);
     const char *t = cli_error_text(reason);
-    applog_append(&a->log, "! 與伺服器的連線中斷：%s", t != NULL ? t : "未知原因");
+    applog_append(&a->log, "! Disconnected from server: %s",
+                  t != NULL ? t : "unknown reason");
 }
 
 /* ================= app ================= */
@@ -361,6 +383,7 @@ int app_init(App *a, CliLink *link, const char *username) {
     a->link = link;
     snprintf(a->username, sizeof a->username, "%s", username);
     atomic_init(&a->room_id, 0);
+    a->room_name[0] = '\0';
     atomic_init(&a->quit, 0);
     atomic_init(&a->disconnected, 0);
     return applog_init(&a->log);
@@ -385,4 +408,8 @@ int app_disconnected(const App *a) {
 
 uint32_t app_room(const App *a) {
     return atomic_load(&((App *)a)->room_id);
+}
+
+const char *app_room_name(const App *a) {
+    return a->room_name;
 }

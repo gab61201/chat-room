@@ -23,9 +23,9 @@ typedef enum {
 
 typedef struct {
     CmdKind kind;
-    char text[CLI_CONTENT_MAX + 1];       /* SAY content / LIST keyword / CREATE name */
+    char text[CLI_CONTENT_MAX + 1];       /* SAY content / LIST keyword / CREATE & JOIN name */
     char password[CLI_ROOM_PASS_MAX + 1]; /* CREATE / JOIN, "" when omitted */
-    uint32_t number;                      /* JOIN room_id / HISTORY limit (0 = default) */
+    uint32_t number;                      /* HISTORY limit (0 = default) */
     char error[160];                      /* CMD_ERROR: message for the user */
 } Command;
 

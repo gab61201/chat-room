@@ -16,7 +16,7 @@ typedef enum {
     PROMPT_EMPTY    = -3
 } PromptResult;
 
-/* Prints "<label>：" to err and reads one line from in into buf (at least
+/* Prints "<label>: " to err and reads one line from in into buf (at least
  * max + 1 bytes), stripping "\n" / "\r\n". secret: disable echo while
  * reading when in is a terminal. On failure the reason is printed to err
  * and buf is unspecified. Requires max < PROMPT_LINE_CAP. */

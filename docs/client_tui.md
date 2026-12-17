@@ -12,17 +12,17 @@
 
 ```text
 ┌──────────────────────────────────────────────┐
-│ chat-room │ Alice │ #7                        │  ← 第 0 行：狀態列（反白）
-│ 已加入 #7（2 人）                              │
-│ ── #7 最近 1 則訊息 ──                         │  ← 第 1 ~ LINES-2 行：訊息紀錄
+│ chat-room │ Alice │ lobby                     │  ← 第 0 行：狀態列（反白）
+│ Joined lobby (2 members)                      │
+│ ── lobby last 1 messages ──                   │  ← 第 1 ~ LINES-2 行：訊息紀錄
 │ [00:01] Bob: early                            │     （最新的在最下面，過長自動換行）
 │ [00:02] Alice: hi all                         │
-│ > 輸入中的文字_                                │  ← 最後一行：輸入列
+│ > typing text_                                │  ← 最後一行：輸入列
 └──────────────────────────────────────────────┘
 ```
 
-- 狀態列：`chat-room │ <使用者> │ #<房間>`，不在房間時顯示 `未加入聊天室`；斷線後顯示
-  `連線中斷，按任意鍵離開`。
+- 狀態列：`chat-room │ <使用者> │ <房名>`，不在房間時顯示 `No room joined`；斷線後顯示
+  `Disconnected, press any key to exit`。
 - 訊息紀錄依終端機寬度換行，寬度以 `wcwidth` 計算（中文佔 2 格）。
 - 輸入列太長時只顯示最後能放下的部分。
 
@@ -85,11 +85,11 @@ size_t tui_tail_fit(const char *s, int width);    /* 從哪個位元組開始，
 run_login 成功後：
   stdin 或 stdout 不是終端機 → 維持原本行為：印「登入成功」並登出（腳本與既有測試使用）
   兩者都是終端機             →
-    app_init → cli_link_start(app_handlers) → applog_append(「歡迎，<名稱>！輸入 /help 查看指令，/quit 離開」)
+    app_init → cli_link_start(app_handlers) → applog_append("Welcome, <name>! Type /help for commands, /quit to exit")
     rc = tui_run(app)
     rc == 0（/quit）：cli_link_send(OP_LOGOUT)
     cli_link_stop → app_destroy
-    斷線：endwin 之後 stderr 印「與伺服器的連線中斷：<原因>」，exit 3
+    斷線：endwin 之後 stderr 印 "Disconnected from server: <reason>"，exit 3
 ```
 
 | 結果 | exit code |

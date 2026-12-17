@@ -33,13 +33,13 @@ typedef struct {
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "用法：%s [-h host] [-p port] [-r | -l]\n"
+            "Usage: %s [-h host] [-p port] [-r | -l]\n"
             "\n"
-            "  （無 -r/-l）  查詢伺服器狀態（線上人數、聊天室數、總請求數）\n"
-            "  -r          註冊新帳號\n"
-            "  -l          登入\n"
-            "  -h host     伺服器位址（IPv4/IPv6/主機名，預設 %s）\n"
-            "  -p port     伺服器埠（1–65535，預設 %d）\n",
+            "  (no -r/-l)  Query server status (online users, total rooms, total requests)\n"
+            "  -r          Register a new account\n"
+            "  -l          Log in\n"
+            "  -h host     Server address (IPv4/IPv6/hostname, default %s)\n"
+            "  -p port     Server port (1-65535, default %d)\n",
             prog, DEFAULT_HOST, DEFAULT_PORT);
 }
 
@@ -98,7 +98,7 @@ static int report_status(int status) {
     if (t != NULL) {
         fprintf(stderr, "%s\n", t);
     } else {
-        fprintf(stderr, "失敗（status = %d）\n", status);
+        fprintf(stderr, "Failed (status = %d)\n", status);
     }
     return EXIT_REJECTED;
 }
@@ -107,13 +107,13 @@ static int report_status(int status) {
  * server errors carry extra detail; the rest use cli_error_text. */
 static int report_cli_error(const CliConn *c, const Options *o, int rc) {
     if (rc == CLI_ERR_CONNECT) {
-        fprintf(stderr, "無法連線到 %s:%u\n", o->host, (unsigned)o->port);
+        fprintf(stderr, "Unable to connect to %s:%u\n", o->host, (unsigned)o->port);
     } else if (rc == CLI_ERR_SERVER) {
-        fprintf(stderr, "伺服器錯誤 %u：%s\n", (unsigned)c->last_err_code,
+        fprintf(stderr, "Server error %u: %s\n", (unsigned)c->last_err_code,
                 c->last_err_msg);
     } else {
         const char *t = cli_error_text(rc);
-        fprintf(stderr, "%s\n", t != NULL ? t : "網路錯誤");
+        fprintf(stderr, "%s\n", t != NULL ? t : "Network error");
     }
     return EXIT_NETWORK;
 }
@@ -138,9 +138,9 @@ static int run_info(CliConn *c, const Options *o) {
     if (rc != CLI_OK) {
         return report_cli_error(c, o, rc);
     }
-    printf("線上人數：%u\n", (unsigned)info.online_users);
-    printf("聊天室數：%u\n", (unsigned)info.total_rooms);
-    printf("總請求數：%llu\n", (unsigned long long)info.total_requests);
+    printf("Online users: %u\n", (unsigned)info.online_users);
+    printf("Total rooms: %u\n", (unsigned)info.total_rooms);
+    printf("Total requests: %llu\n", (unsigned long long)info.total_requests);
     return EXIT_OKAY;
 }
 
@@ -151,9 +151,9 @@ typedef struct {
 } Credentials;
 
 static int input_login(Credentials *cr) {
-    if (prompt_field(stdin, stderr, "帳號", cr->account,
+    if (prompt_field(stdin, stderr, "Account", cr->account,
                      CLI_ACCOUNT_MAX, 0) != PROMPT_OK ||
-        prompt_field(stdin, stderr, "密碼", cr->password,
+        prompt_field(stdin, stderr, "Password", cr->password,
                      CLI_PASSWORD_MAX, 1) != PROMPT_OK) {
         return -1;
     }
@@ -164,15 +164,15 @@ static int input_login(Credentials *cr) {
 static int input_register(Credentials *cr) {
     char confirm[CLI_PASSWORD_MAX + 1];
     if (input_login(cr) != 0 ||
-        prompt_field(stdin, stderr, "確認密碼", confirm,
+        prompt_field(stdin, stderr, "Confirm password", confirm,
                      CLI_PASSWORD_MAX, 1) != PROMPT_OK) {
         return -1;
     }
     if (strcmp(cr->password, confirm) != 0) {
-        fputs("兩次輸入的密碼不一致\n", stderr);
+        fputs("Passwords do not match\n", stderr);
         return -1;
     }
-    return prompt_field(stdin, stderr, "顯示名稱", cr->username,
+    return prompt_field(stdin, stderr, "Username", cr->username,
                         CLI_USERNAME_MAX, 0) == PROMPT_OK ? 0 : -1;
 }
 
@@ -181,7 +181,7 @@ static int run_register(CliConn *c, const Options *o, const Credentials *cr) {
     int code = report_result(
         c, o, cli_register(c, cr->account, cr->password, cr->username, &uid));
     if (code == EXIT_OKAY) {
-        printf("註冊成功：user_id = %u\n", (unsigned)uid);
+        printf("Registration succeeded: user_id = %u\n", (unsigned)uid);
     }
     return code;
 }
@@ -192,7 +192,7 @@ static int run_chat(CliConn *c, const char *name) {
     static CliLink link; /* one chat session per process */
     static App app;
     if (app_init(&app, &link, name) != 0) {
-        fputs("無法建立聊天畫面\n", stderr);
+        fputs("Unable to initialize chat screen\n", stderr);
         cli_logout(c);
         return EXIT_NETWORK;
     }
@@ -200,11 +200,11 @@ static int run_chat(CliConn *c, const char *name) {
     int rc = cli_link_start(&link, c, &h, 0);
     if (rc != CLI_OK) {
         app_destroy(&app);
-        fputs("無法啟動收訊執行緒\n", stderr);
+        fputs("Unable to start receiver thread\n", stderr);
         cli_logout(c);
         return EXIT_NETWORK;
     }
-    applog_append(&app.log, "歡迎，%s！輸入 /help 查看指令，/quit 離開", name);
+    applog_append(&app.log, "Welcome, %s! Type /help for commands, /quit to exit", name);
 
     int reason = tui_run(&app);
     if (reason == 0) {
@@ -214,7 +214,8 @@ static int run_chat(CliConn *c, const char *name) {
     app_destroy(&app);
     if (reason != 0) {
         const char *t = cli_error_text(reason);
-        fprintf(stderr, "與伺服器的連線中斷：%s\n", t != NULL ? t : "網路錯誤");
+        fprintf(stderr, "Disconnected from server: %s\n",
+                t != NULL ? t : "Network error");
         return EXIT_NETWORK;
     }
     return EXIT_OKAY;
@@ -230,7 +231,7 @@ static int run_login(CliConn *c, const Options *o, const Credentials *cr) {
     }
     /* Scripts (stdin or stdout not a terminal) only check the login. */
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-        printf("登入成功：%s（user_id = %u）\n", name, (unsigned)uid);
+        printf("Login succeeded: %s (user_id = %u)\n", name, (unsigned)uid);
         cli_logout(c);
         return EXIT_OKAY;
     }

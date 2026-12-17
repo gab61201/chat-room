@@ -48,6 +48,7 @@ void app_submit(App *a, const char *line);
 int  app_should_quit(const App *a);       /* /quit 之後為 1 */
 int  app_disconnected(const App *a);      /* 0 或斷線原因（CliError） */
 uint32_t app_room(const App *a);          /* 目前聊天室，0 = 沒有 */
+const char *app_room_name(const App *a);  /* 目前聊天室名稱，未加入為 "" */
 
 void app_format_message(const CliMessage *m, int show_room,
                         char *buf, size_t cap);
@@ -67,12 +68,12 @@ void app_format_message(const CliMessage *m, int show_room,
 
 | 指令 | 成功時寫入 | 其他 |
 |---|---|---|
-| 發言 | `[HH:MM] <自己>: <內容>`（時間取 `OP_MSG_ACK` 的 `server_ts_ms`） | 不在聊天室：`! 尚未加入聊天室，請先 /join <room_id>`，不送出 |
-| `/list [kw]` | `聊天室（N）：`，每間一行 `  #id 名稱（M 人）`，私人房加 ` [私人]`；0 間寫 `沒有符合的聊天室` | 最多列 50 間 |
-| `/create name [pw]` | `已建立聊天室 #id <名稱>，輸入 /join id 加入` | 有密碼即私人房 |
-| `/join id [pw]` | 先加入新房間；成功後若原本在其他房間，再送 `OP_ROOM_LEAVE` 離開原房間；`已加入 #id（M 人）`，接著載入最近 50 則歷史 | 失敗時留在原房間（因為是先加入、後離開） |
-| `/leave` | 送 `OP_ROOM_LEAVE`；`已離開 #id` | 不在聊天室：`! 目前不在任何聊天室` |
-| `/history [n]` | `── #id 最近 N 則訊息 ──`，再逐則寫入 | 不在聊天室：同上 |
+| 發言 | `[HH:MM] <自己>: <內容>`（時間取 `OP_MSG_ACK` 的 `server_ts_ms`） | 不在聊天室：`! Not in a room; use /join <name> first`，不送出 |
+| `/list [kw]` | `Rooms (N):`，每間一行 `  <name> (M members)`，私人房加 ` [private]`；0 間寫 `No matching rooms` | 最多列 50 間 |
+| `/create name [pw]` | `Created room <name>; type /join <name> to join` | 有密碼即私人房 |
+| `/join name [pw]` | 先以 `cli_room_list` 查詢完全相符的 `room_id`（找不到則顯示 `Room does not exist`），再加入新房間；成功後若原本在其他房間，再送 `OP_ROOM_LEAVE` 離開原房間；`Joined <name> (M members)`，接著載入最近 50 則歷史 | 失敗時留在原房間（因為是先加入、後離開） |
+| `/leave` | 送 `OP_ROOM_LEAVE`；`Left <name>` | 不在聊天室：`! Not in any room` |
+| `/history [n]` | `── <name> last N messages ──`，再逐則寫入 | 不在聊天室：同上 |
 | `/help` | `cmd_help_text()` 的每一行 | |
 | `/quit` | 不寫入，`app_should_quit` 變 1（登出由 UI 處理） | |
 | 解析錯誤 | `! <錯誤說明>` | |
@@ -91,9 +92,9 @@ void app_format_message(const CliMessage *m, int show_room,
 |---|---|
 | `OP_MSG_PUSH`，目前聊天室 | `[HH:MM] <發送者>: <內容>` |
 | `OP_MSG_PUSH`，其他聊天室 | `[HH:MM] #id <發送者>: <內容>` |
-| `OP_MSG_PUSH` 無法解析 | `! 收到無法解析的推播` |
-| seq 0 的 `OP_ERROR_RESP` | `! 伺服器錯誤 <code>：<message>` |
-| 斷線 | `! 與伺服器的連線中斷：<原因>`，`app_disconnected` 回傳原因 |
+| `OP_MSG_PUSH` 無法解析 | `! Received malformed push message` |
+| seq 0 的 `OP_ERROR_RESP` | `! Server error <code>: <message>` |
+| 斷線 | `! Disconnected from server: <reason>`，`app_disconnected` 回傳原因 |
 
 `app_format_message` 以本地時區的 `HH:MM` 顯示 `ts_ms`。訊息內容若含換行，會被
 `applog_append` 拆成多行。

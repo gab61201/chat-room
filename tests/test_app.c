@@ -153,6 +153,16 @@ static void script_join(Script *s) {
     assert(s->done == s->nsteps);
 }
 
+/* LIST with room #7 "lobby" (also includes "lobby2" to test exact match). */
+static const uint8_t LIST_LOBBY[] = {
+    0, 0, 0, 0, 0, 2,
+    0, 0, 0, 8, 0, 6, 'l', 'o', 'b', 'b', 'y', '2', 0, 0, 0, 1, 0,
+    0, 0, 0, 7, 0, 5, 'l', 'o', 'b', 'b', 'y', 0, 0, 0, 2, 0
+};
+static const uint8_t LIST_DEV[] = {
+    0, 0, 0, 0, 0, 1,
+    0, 0, 0, 9, 0, 3, 'd', 'e', 'v', 0, 0, 0, 1, 0
+};
 /* JOIN OK (2 members) + HISTORY with one message from Bob at 00:01 UTC. */
 static const uint8_t JOIN_OK[] = {0, 0, 0, 0, 0, 2};
 static const uint8_t HISTORY_7[] = {
@@ -165,15 +175,17 @@ static const uint8_t HISTORY_7[] = {
 static void join_room_7(Fixture *f) {
     Script s;
     script_init(&s, f);
+    script_add(&s, OP_ROOM_LIST_RESP, LIST_LOBBY, sizeof LIST_LOBBY);
     script_add(&s, OP_ROOM_JOIN_RESP, JOIN_OK, sizeof JOIN_OK);
     script_add(&s, OP_HISTORY_RESP, HISTORY_7, sizeof HISTORY_7);
     script_start(&s);
-    app_submit(&f->app, "/join 7");
+    app_submit(&f->app, "/join lobby");
     script_join(&s);
-    assert(s.steps[0].req_op == OP_ROOM_JOIN_REQ);
-    assert(s.steps[1].req_op == OP_HISTORY_REQ);
+    assert(s.steps[0].req_op == OP_ROOM_LIST_REQ);
+    assert(s.steps[1].req_op == OP_ROOM_JOIN_REQ);
+    assert(s.steps[2].req_op == OP_HISTORY_REQ);
     const uint8_t hist_req[] = {0, 0, 0, 7, 0, 0, 0, 50};
-    assert(s.steps[1].req_len == 8 && memcmp(s.steps[1].req, hist_req, 8) == 0);
+    assert(s.steps[2].req_len == 8 && memcmp(s.steps[2].req, hist_req, 8) == 0);
 }
 
 /* ---------------- AppLog ---------------- */
@@ -242,9 +254,9 @@ static void test_rejected_without_room(void) {
     Fixture f;
     fx_start(&f);
     app_submit(&f.app, "hello");
-    assert(log_has(&f.app.log, "! 尚未加入聊天室，請先 /join <room_id>"));
+    assert(log_has(&f.app.log, "! Not in a room; use /join <name> first"));
     app_submit(&f.app, "/leave");
-    assert(log_has(&f.app.log, "! 目前不在任何聊天室"));
+    assert(log_has(&f.app.log, "! Not in any room"));
     app_submit(&f.app, "/history");
     assert_nothing_sent(&f);
     assert(app_room(&f.app) == 0);
@@ -256,7 +268,7 @@ static void test_join_and_say(void) {
     fx_start(&f);
     join_room_7(&f);
     assert(app_room(&f.app) == 7);
-    assert(log_has(&f.app.log, "已加入 #7（2 人）"));
+    assert(log_has(&f.app.log, "Joined lobby (2 members)"));
     assert(log_has(&f.app.log, "[00:01] Bob: early"));
 
     Script s;
@@ -283,19 +295,21 @@ static void test_switch_room_leaves_previous(void) {
 
     Script s;
     script_init(&s, &f);
-    /* join the new room first, then leave the old one */
+    /* resolve room name, join the new room first, then leave the old one */
+    script_add(&s, OP_ROOM_LIST_RESP, LIST_DEV, sizeof LIST_DEV);
     script_add(&s, OP_ROOM_JOIN_RESP, JOIN_OK, sizeof JOIN_OK);
     script_add(&s, 0, NULL, 0); /* ROOM_LEAVE 7, no response */
     const uint8_t empty_hist[] = {0, 0, 0, 0, 0, 9, 0, 0, 0, 0};
     script_add(&s, OP_HISTORY_RESP, empty_hist, sizeof empty_hist);
     script_start(&s);
-    app_submit(&f.app, "/join 9");
+    app_submit(&f.app, "/join dev");
     script_join(&s);
     const uint8_t leave7[] = {0, 0, 0, 7};
-    assert(s.steps[0].req_op == OP_ROOM_JOIN_REQ);
-    assert(s.steps[1].req_op == OP_ROOM_LEAVE);
-    assert(memcmp(s.steps[1].req, leave7, 4) == 0);
-    assert(s.steps[2].req_op == OP_HISTORY_REQ);
+    assert(s.steps[0].req_op == OP_ROOM_LIST_REQ);
+    assert(s.steps[1].req_op == OP_ROOM_JOIN_REQ);
+    assert(s.steps[2].req_op == OP_ROOM_LEAVE);
+    assert(memcmp(s.steps[2].req, leave7, 4) == 0);
+    assert(s.steps[3].req_op == OP_HISTORY_REQ);
     assert(app_room(&f.app) == 9);
 
     /* /leave */
@@ -306,7 +320,7 @@ static void test_switch_room_leaves_previous(void) {
     script_join(&s);
     assert(s.steps[0].req_op == OP_ROOM_LEAVE);
     assert(app_room(&f.app) == 0);
-    assert(log_has(&f.app.log, "已離開 #9"));
+    assert(log_has(&f.app.log, "Left dev"));
 
     fx_end(&f);
 }
@@ -316,12 +330,23 @@ static void test_join_failure_keeps_room(void) {
     fx_start(&f);
     Script s;
     script_init(&s, &f);
+    script_add(&s, OP_ROOM_LIST_RESP, LIST_LOBBY, sizeof LIST_LOBBY);
     const uint8_t wrong[] = {0x00, 0x07};
     script_add(&s, OP_ROOM_JOIN_RESP, wrong, sizeof wrong);
     script_start(&s);
-    app_submit(&f.app, "/join 7 bad");
+    app_submit(&f.app, "/join lobby bad");
     script_join(&s);
-    assert(log_has(&f.app.log, "! 聊天室密碼錯誤"));
+    assert(log_has(&f.app.log, "! Incorrect room password"));
+    assert(app_room(&f.app) == 0);
+
+    /* unknown room name */
+    script_init(&s, &f);
+    const uint8_t none[] = {0, 0, 0, 0, 0, 0};
+    script_add(&s, OP_ROOM_LIST_RESP, none, sizeof none);
+    script_start(&s);
+    app_submit(&f.app, "/join ghost");
+    script_join(&s);
+    assert(log_has(&f.app.log, "! Room does not exist"));
     assert(app_room(&f.app) == 0);
     fx_end(&f);
 }
@@ -343,13 +368,13 @@ static void test_list_and_create(void) {
     app_submit(&f.app, "/list");
     app_submit(&f.app, "/create dev pw");
     script_join(&s);
-    assert(log_has(&f.app.log, "聊天室（2）："));
-    assert(log_has(&f.app.log, "  #1 lobby（3 人）"));
-    assert(log_has(&f.app.log, "  #7 vip（1 人） [私人]"));
+    assert(log_has(&f.app.log, "Rooms (2):"));
+    assert(log_has(&f.app.log, "  lobby (3 members)"));
+    assert(log_has(&f.app.log, "  vip (1 members) [private]"));
     const uint8_t create_req[] = {0, 3, 'd', 'e', 'v', 1, 0, 2, 'p', 'w'};
     assert(s.steps[1].req_len == sizeof create_req);
     assert(memcmp(s.steps[1].req, create_req, sizeof create_req) == 0);
-    assert(log_has(&f.app.log, "已建立聊天室 #8 dev，輸入 /join 8 加入"));
+    assert(log_has(&f.app.log, "Created room dev; type /join dev to join"));
 
     /* empty list */
     script_init(&s, &f);
@@ -358,7 +383,7 @@ static void test_list_and_create(void) {
     script_start(&s);
     app_submit(&f.app, "/list zzz");
     script_join(&s);
-    assert(log_has(&f.app.log, "沒有符合的聊天室"));
+    assert(log_has(&f.app.log, "No matching rooms"));
     fx_end(&f);
 }
 
@@ -366,9 +391,9 @@ static void test_help_error_quit(void) {
     Fixture f;
     fx_start(&f);
     app_submit(&f.app, "/help");
-    assert(log_has(&f.app.log, "/join <room_id> [密碼]"));
+    assert(log_has(&f.app.log, "/join <name> [password]"));
     app_submit(&f.app, "/nope");
-    assert(log_has(&f.app.log, "! 未知指令：/nope"));
+    assert(log_has(&f.app.log, "! Unknown command: /nope"));
     app_submit(&f.app, "   ");
     assert(!app_should_quit(&f.app));
     app_submit(&f.app, "/quit");
@@ -388,7 +413,7 @@ static void test_server_error_text(void) {
     script_start(&s);
     app_submit(&f.app, "/list");
     script_join(&s);
-    assert(log_has(&f.app.log, "! 伺服器錯誤 2：login required"));
+    assert(log_has(&f.app.log, "! Server error 2: login required"));
     fx_end(&f);
 }
 
@@ -411,11 +436,11 @@ static void test_push_and_disconnect(void) {
 
     const uint8_t err[] = {0, 4, 0, 4, 'b', 'y', 'e', '!'};
     assert(net_send_packet(f.srv, OP_ERROR_RESP, 0, err, sizeof err) == 0);
-    assert(log_wait(&f.app.log, "! 伺服器錯誤 4：bye!"));
+    assert(log_wait(&f.app.log, "! Server error 4: bye!"));
 
     close(f.srv);
     f.srv = -1;
-    assert(log_wait(&f.app.log, "! 與伺服器的連線中斷：伺服器關閉了連線"));
+    assert(log_wait(&f.app.log, "! Disconnected from server: Server closed the connection"));
     assert(app_disconnected(&f.app) == CLI_ERR_CLOSED);
     fx_end(&f);
 }

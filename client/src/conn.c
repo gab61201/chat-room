@@ -338,29 +338,29 @@ int cli_logout(CliConn *c) {
 
 const char *cli_status_text(int status) {
     switch (status) {
-    case 1:  return "帳號或密碼錯誤";
-    case 2:  return "帳號已被使用";
-    case 3:  return "帳號因連續登入失敗暫時封鎖，請稍後再試";
-    case 4:  return "聊天室名稱已被使用";
-    case 5:  return "聊天室不存在";
-    case 6:  return "這是私人聊天室，需要密碼";
-    case 7:  return "聊天室密碼錯誤";
-    case 8:  return "尚未加入這個聊天室";
-    case 9:  return "輸入格式不正確";
-    case 10: return "伺服器內部錯誤";
+    case 1:  return "Invalid account or password";
+    case 2:  return "Account already exists";
+    case 3:  return "Account temporarily locked due to too many failed logins; please try again later";
+    case 4:  return "Room name already exists";
+    case 5:  return "Room does not exist";
+    case 6:  return "This is a private room; password required";
+    case 7:  return "Incorrect room password";
+    case 8:  return "You are not in this room";
+    case 9:  return "Invalid input format";
+    case 10: return "Internal server error";
     default: return NULL;
     }
 }
 
 const char *cli_error_text(int rc) {
     switch (rc) {
-    case CLI_ERR_INVALID_ARG: return "輸入不符合規格";
-    case CLI_ERR_CONNECT:     return "無法連線到伺服器";
-    case CLI_ERR_TIMEOUT:     return "等待伺服器回應逾時";
-    case CLI_ERR_CLOSED:      return "伺服器關閉了連線";
-    case CLI_ERR_PROTO:       return "收到無法解析的伺服器回應";
-    case CLI_ERR_SERVER:      return "伺服器錯誤";
-    case CLI_ERR_IO:          return "網路錯誤";
+    case CLI_ERR_INVALID_ARG: return "Invalid argument";
+    case CLI_ERR_CONNECT:     return "Unable to connect to server";
+    case CLI_ERR_TIMEOUT:     return "Timed out waiting for server response";
+    case CLI_ERR_CLOSED:      return "Server closed the connection";
+    case CLI_ERR_PROTO:       return "Received malformed server response";
+    case CLI_ERR_SERVER:      return "Server error";
+    case CLI_ERR_IO:          return "Network error";
     default:                  return NULL;
     }
 }

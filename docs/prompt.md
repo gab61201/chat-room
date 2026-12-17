@@ -28,7 +28,7 @@ int prompt_field(FILE *in, FILE *err, const char *label,
 |---|---|
 | `in` | 輸入來源（CLI 傳 `stdin`，測試傳 `fmemopen` 的 stream） |
 | `err` | 提示與錯誤訊息的輸出（CLI 傳 `stderr`） |
-| `label` | 欄位名稱，例如 `帳號`；提示印成 `帳號：` |
+| `label` | 欄位名稱，例如 `Account`；提示印成 `Account: ` |
 | `buf` | 輸出，**至少 `max + 1` bytes**；成功時為 NUL 結尾的欄位內容 |
 | `max` | 欄位長度上限（bytes），須小於 `PROMPT_LINE_CAP` |
 | `secret` | 非 0 時，若 `in` 是終端機就關閉回顯 |
@@ -37,9 +37,9 @@ int prompt_field(FILE *in, FILE *err, const char *label,
 
 | 回傳 | 情況 | 印到 `err` 的訊息 |
 |---|---|---|
-| `PROMPT_EOF` | 讀到 EOF，沒有任何內容 | `輸入未完成：缺少<label>` |
-| `PROMPT_TOO_LONG` | 去掉行尾後超過 `max` bytes | `<label>過長（上限 <max> bytes）` |
-| `PROMPT_EMPTY` | 空行 | `<label>不能為空` |
+| `PROMPT_EOF` | 讀到 EOF，沒有任何內容 | `Incomplete input: missing <label>` |
+| `PROMPT_TOO_LONG` | 去掉行尾後超過 `max` bytes | `<label> is too long (max <max> bytes)` |
+| `PROMPT_EMPTY` | 空行 | `<label> cannot be empty` |
 
 `max >= PROMPT_LINE_CAP`、`NULL` 參數屬於呼叫端錯誤，回 `PROMPT_EOF` 並不讀取。
 
@@ -63,7 +63,7 @@ int prompt_field(FILE *in, FILE *err, const char *label,
 
 以 `fmemopen` 提供輸入、`open_memstream` 收集 `err`：
 
-- LF、CRLF、最後一行沒有換行都能讀出正確內容，並印出 `<label>：` 提示
+- LF、CRLF、最後一行沒有換行都能讀出正確內容，並印出 `<label>: ` 提示
 - 長度剛好 `max` 通過；`max + 1` 回 `PROMPT_TOO_LONG` 並印出上限
 - 超過 `PROMPT_LINE_CAP` 的行回 `PROMPT_TOO_LONG`，下一次呼叫讀到的是下一行
 - 空行回 `PROMPT_EMPTY`、EOF 回 `PROMPT_EOF`，各自印出對應訊息

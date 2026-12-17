@@ -28,6 +28,7 @@ typedef struct {
     char username[CLI_USERNAME_MAX + 1];
     AppLog log;
     atomic_uint room_id;   /* current room, 0 = none */
+    char room_name[CLI_ROOM_NAME_MAX + 1]; /* current room name (UI thread) */
     atomic_int quit;       /* set by /quit */
     atomic_int disconnected; /* 0 or the CliError reason */
 } App;
@@ -57,6 +58,7 @@ void app_submit(App *a, const char *line);
 int app_should_quit(const App *a);
 int app_disconnected(const App *a);
 uint32_t app_room(const App *a);
+const char *app_room_name(const App *a);
 
 /* "[HH:MM] sender: content", or "[HH:MM] #room sender: content" when
  * show_room is set. Local time. */

@@ -95,7 +95,7 @@ int prompt_field(FILE *in, FILE *err, const char *label,
      * seeing the label can be echoed. */
     struct sigaction old_sa;
     int hidden = secret && echo_off(fileno(in), &old_sa);
-    fprintf(err, "%s：", label);
+    fprintf(err, "%s: ", label);
     fflush(err);
 
     char line[PROMPT_LINE_CAP];
@@ -113,13 +113,13 @@ int prompt_field(FILE *in, FILE *err, const char *label,
 
     switch (rc) {
     case PROMPT_EOF:
-        fprintf(err, "輸入未完成：缺少%s\n", label);
+        fprintf(err, "Incomplete input: missing %s\n", label);
         break;
     case PROMPT_TOO_LONG:
-        fprintf(err, "%s過長（上限 %zu bytes）\n", label, max);
+        fprintf(err, "%s is too long (max %zu bytes)\n", label, max);
         break;
     case PROMPT_EMPTY:
-        fprintf(err, "%s不能為空\n", label);
+        fprintf(err, "%s cannot be empty\n", label);
         break;
     default:
         memcpy(buf, line, n + 1);

@@ -50,16 +50,16 @@ static void test_reads_lf_crlf_and_last_line(void) {
     io_open(&io, "alice\nsecret\r\nAlice");
     char buf[65];
 
-    assert(prompt_field(io.in, io.err, "帳號", buf, 64, 0) == PROMPT_OK);
+    assert(prompt_field(io.in, io.err, "Account", buf, 64, 0) == PROMPT_OK);
     assert(strcmp(buf, "alice") == 0);
-    assert(strcmp(io_err(&io), "帳號：") == 0);
+    assert(strcmp(io_err(&io), "Account: ") == 0);
 
-    assert(prompt_field(io.in, io.err, "密碼", buf, 64, 1) == PROMPT_OK);
+    assert(prompt_field(io.in, io.err, "Password", buf, 64, 1) == PROMPT_OK);
     assert(strcmp(buf, "secret") == 0); /* CRLF stripped; secret no-op */
 
-    assert(prompt_field(io.in, io.err, "顯示名稱", buf, 64, 0) == PROMPT_OK);
+    assert(prompt_field(io.in, io.err, "Username", buf, 64, 0) == PROMPT_OK);
     assert(strcmp(buf, "Alice") == 0); /* no trailing newline */
-    assert(strcmp(io_err(&io), "帳號：密碼：顯示名稱：") == 0);
+    assert(strcmp(io_err(&io), "Account: Password: Username: ") == 0);
 
     io_close(&io);
 }
@@ -75,11 +75,11 @@ static void test_length_limit(void) {
     Io io;
     io_open(&io, input);
     char buf[9];
-    assert(prompt_field(io.in, io.err, "帳號", buf, 8, 0) == PROMPT_OK);
+    assert(prompt_field(io.in, io.err, "Account", buf, 8, 0) == PROMPT_OK);
     assert(strcmp(buf, "aaaaaaaa") == 0); /* exactly max */
-    assert(prompt_field(io.in, io.err, "帳號", buf, 8, 0) ==
+    assert(prompt_field(io.in, io.err, "Account", buf, 8, 0) ==
            PROMPT_TOO_LONG);
-    assert(strstr(io_err(&io), "帳號過長（上限 8 bytes）\n") != NULL);
+    assert(strstr(io_err(&io), "Account is too long (max 8 bytes)\n") != NULL);
     io_close(&io);
 }
 
@@ -94,9 +94,9 @@ static void test_overlong_line_is_drained(void) {
     Io io;
     io_open(&io, input);
     char buf[65];
-    assert(prompt_field(io.in, io.err, "帳號", buf, 64, 0) ==
+    assert(prompt_field(io.in, io.err, "Account", buf, 64, 0) ==
            PROMPT_TOO_LONG);
-    assert(prompt_field(io.in, io.err, "密碼", buf, 64, 0) == PROMPT_OK);
+    assert(prompt_field(io.in, io.err, "Password", buf, 64, 0) == PROMPT_OK);
     assert(strcmp(buf, "next") == 0);
     io_close(&io);
     free(input);
@@ -106,14 +106,14 @@ static void test_empty_and_eof(void) {
     Io io;
     io_open(&io, "\r\n");
     char buf[65];
-    assert(prompt_field(io.in, io.err, "帳號", buf, 64, 0) == PROMPT_EMPTY);
-    assert(strstr(io_err(&io), "帳號不能為空\n") != NULL);
-    assert(prompt_field(io.in, io.err, "密碼", buf, 64, 1) == PROMPT_EOF);
-    assert(strstr(io_err(&io), "輸入未完成：缺少密碼\n") != NULL);
+    assert(prompt_field(io.in, io.err, "Account", buf, 64, 0) == PROMPT_EMPTY);
+    assert(strstr(io_err(&io), "Account cannot be empty\n") != NULL);
+    assert(prompt_field(io.in, io.err, "Password", buf, 64, 1) == PROMPT_EOF);
+    assert(strstr(io_err(&io), "Incomplete input: missing Password\n") != NULL);
     io_close(&io);
 
     io_open(&io, "");
-    assert(prompt_field(io.in, io.err, "帳號", buf, 64, 0) == PROMPT_EOF);
+    assert(prompt_field(io.in, io.err, "Account", buf, 64, 0) == PROMPT_EOF);
     io_close(&io);
 }
 
@@ -121,14 +121,14 @@ static void test_invalid_args(void) {
     Io io;
     io_open(&io, "alice\n");
     char buf[PROMPT_LINE_CAP + 1];
-    assert(prompt_field(NULL, io.err, "帳號", buf, 64, 0) == PROMPT_EOF);
-    assert(prompt_field(io.in, NULL, "帳號", buf, 64, 0) == PROMPT_EOF);
+    assert(prompt_field(NULL, io.err, "Account", buf, 64, 0) == PROMPT_EOF);
+    assert(prompt_field(io.in, NULL, "Account", buf, 64, 0) == PROMPT_EOF);
     assert(prompt_field(io.in, io.err, NULL, buf, 64, 0) == PROMPT_EOF);
-    assert(prompt_field(io.in, io.err, "帳號", NULL, 64, 0) == PROMPT_EOF);
-    assert(prompt_field(io.in, io.err, "帳號", buf, PROMPT_LINE_CAP, 0) ==
+    assert(prompt_field(io.in, io.err, "Account", NULL, 64, 0) == PROMPT_EOF);
+    assert(prompt_field(io.in, io.err, "Account", buf, PROMPT_LINE_CAP, 0) ==
            PROMPT_EOF);
     /* nothing was consumed by the rejected calls */
-    assert(prompt_field(io.in, io.err, "帳號", buf, 64, 0) == PROMPT_OK);
+    assert(prompt_field(io.in, io.err, "Account", buf, 64, 0) == PROMPT_OK);
     assert(strcmp(buf, "alice") == 0);
     io_close(&io);
 }

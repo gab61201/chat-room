@@ -49,7 +49,7 @@ static void test_say_length(void) {
 
     line[4096] = 'a';
     line[4097] = '\0';
-    expect_error(line, "訊息過長（上限 4096 bytes）");
+    expect_error(line, "Message is too long (max 4096 bytes)");
     free(line);
 }
 
@@ -58,12 +58,12 @@ static void test_list(void) {
     assert(c->kind == CMD_LIST && c->text[0] == '\0');
     c = parse("/list lob");
     assert(c->kind == CMD_LIST && strcmp(c->text, "lob") == 0);
-    expect_error("/list a b", "用法：/list");
+    expect_error("/list a b", "Usage: /list");
 
     char line[80] = "/list ";
     memset(line + 6, 'k', 65);
     line[71] = '\0';
-    expect_error(line, "關鍵字過長（上限 64 bytes）");
+    expect_error(line, "Keyword is too long (max 64 bytes)");
 }
 
 static void test_create(void) {
@@ -75,34 +75,40 @@ static void test_create(void) {
     assert(c->kind == CMD_CREATE && strcmp(c->text, "vip") == 0);
     assert(strcmp(c->password, "secret") == 0);
 
-    expect_error("/create", "用法：/create");
-    expect_error("/create a b c", "用法：/create");
+    expect_error("/create", "Usage: /create");
+    expect_error("/create a b c", "Usage: /create");
 
     char line[160] = "/create ";
     memset(line + 8, 'n', 65);
     line[73] = '\0';
-    expect_error(line, "房名過長（上限 64 bytes）");
+    expect_error(line, "Room name is too long (max 64 bytes)");
 
     char pw[160] = "/create r ";
     memset(pw + 10, 'p', 129);
     pw[139] = '\0';
-    expect_error(pw, "密碼過長（上限 128 bytes）");
+    expect_error(pw, "Password is too long (max 128 bytes)");
 }
 
 static void test_join(void) {
-    const Command *c = parse("/join 7");
-    assert(c->kind == CMD_JOIN && c->number == 7 && c->password[0] == '\0');
-    c = parse("/join\t4294967295 pw");
-    assert(c->kind == CMD_JOIN && c->number == 4294967295U);
+    const Command *c = parse("/join lobby");
+    assert(c->kind == CMD_JOIN && strcmp(c->text, "lobby") == 0);
+    assert(c->password[0] == '\0');
+    c = parse("/join\tvip pw");
+    assert(c->kind == CMD_JOIN && strcmp(c->text, "vip") == 0);
     assert(strcmp(c->password, "pw") == 0);
 
-    expect_error("/join", "用法：/join");
-    expect_error("/join 0", "用法：/join");
-    expect_error("/join 4294967296", "用法：/join");
-    expect_error("/join abc", "用法：/join");
-    expect_error("/join 7x", "用法：/join");
-    expect_error("/join -1", "用法：/join");
-    expect_error("/join 1 2 3", "用法：/join");
+    expect_error("/join", "Usage: /join");
+    expect_error("/join a b c", "Usage: /join");
+
+    char line[160] = "/join ";
+    memset(line + 6, 'n', 65);
+    line[71] = '\0';
+    expect_error(line, "Room name is too long (max 64 bytes)");
+
+    char pw[160] = "/join r ";
+    memset(pw + 8, 'p', 129);
+    pw[137] = '\0';
+    expect_error(pw, "Password is too long (max 128 bytes)");
 }
 
 static void test_history(void) {
@@ -112,25 +118,25 @@ static void test_history(void) {
     assert(c->kind == CMD_HISTORY && c->number == 200);
     c = parse("/history 1");
     assert(c->kind == CMD_HISTORY && c->number == 1);
-    expect_error("/history 0", "用法：/history");
-    expect_error("/history 201", "用法：/history");
-    expect_error("/history x", "用法：/history");
-    expect_error("/history 1 2", "用法：/history");
+    expect_error("/history 0", "Usage: /history");
+    expect_error("/history 201", "Usage: /history");
+    expect_error("/history x", "Usage: /history");
+    expect_error("/history 1 2", "Usage: /history");
 }
 
 static void test_no_arg_commands(void) {
     assert(parse("/leave")->kind == CMD_LEAVE);
     assert(parse("/help")->kind == CMD_HELP);
     assert(parse("/quit\r\n")->kind == CMD_QUIT);
-    expect_error("/leave now", "用法：/leave");
-    expect_error("/quit x", "用法：/quit");
-    expect_error("/help me", "用法：/help");
+    expect_error("/leave now", "Usage: /leave");
+    expect_error("/quit x", "Usage: /quit");
+    expect_error("/help me", "Usage: /help");
 }
 
 static void test_unknown(void) {
-    expect_error("/foo bar", "未知指令：/foo（輸入 /help 查看指令）");
-    expect_error("/", "未知指令：/（輸入 /help 查看指令）");
-    expect_error("/LIST", "未知指令：/LIST");
+    expect_error("/foo bar", "Unknown command: /foo (type /help for commands)");
+    expect_error("/", "Unknown command: / (type /help for commands)");
+    expect_error("/LIST", "Unknown command: /LIST");
 }
 
 static void test_fields_reset(void) {

@@ -612,8 +612,8 @@ static void test_status_and_error_texts(void) {
             assert(strcmp(t, cli_status_text(other)) != 0);
         }
     }
-    assert(strcmp(cli_status_text(2), "帳號已被使用") == 0);
-    assert(strcmp(cli_status_text(7), "聊天室密碼錯誤") == 0);
+    assert(strcmp(cli_status_text(2), "Account already exists") == 0);
+    assert(strcmp(cli_status_text(7), "Incorrect room password") == 0);
     assert(cli_status_text(0) == NULL);
     assert(cli_status_text(11) == NULL);
 
@@ -623,7 +623,8 @@ static void test_status_and_error_texts(void) {
     for (size_t i = 0; i < sizeof errs / sizeof errs[0]; ++i) {
         assert(cli_error_text(errs[i]) != NULL);
     }
-    assert(strcmp(cli_error_text(CLI_ERR_TIMEOUT), "等待伺服器回應逾時") == 0);
+    assert(strcmp(cli_error_text(CLI_ERR_TIMEOUT),
+                  "Timed out waiting for server response") == 0);
     assert(cli_error_text(CLI_OK) == NULL);
     assert(cli_error_text(-1) == NULL);
 }

@@ -17,25 +17,25 @@ typedef struct {
 } CmdSpec;
 
 static const CmdSpec SPECS[] = {
-    {"/list",    CMD_LIST,    0, 1, "/list [關鍵字]"},
-    {"/create",  CMD_CREATE,  1, 2, "/create <房名> [密碼]"},
-    {"/join",    CMD_JOIN,    1, 2, "/join <room_id> [密碼]"},
+    {"/list",    CMD_LIST,    0, 1, "/list [keyword]"},
+    {"/create",  CMD_CREATE,  1, 2, "/create <name> [password]"},
+    {"/join",    CMD_JOIN,    1, 2, "/join <name> [password]"},
     {"/leave",   CMD_LEAVE,   0, 0, "/leave"},
-    {"/history", CMD_HISTORY, 0, 1, "/history [筆數]"},
+    {"/history", CMD_HISTORY, 0, 1, "/history [count]"},
     {"/help",    CMD_HELP,    0, 0, "/help"},
     {"/quit",    CMD_QUIT,    0, 0, "/quit"},
 };
 
 static const char HELP[] =
-    "/list [關鍵字]            列出公開聊天室\n"
-    "/create <房名> [密碼]     建立聊天室（給密碼即為私人房）\n"
-    "/join <room_id> [密碼]    加入聊天室並切換過去\n"
-    "/leave                    離開目前的聊天室\n"
-    "/history [筆數]           重新載入目前聊天室的歷史（1–200）\n"
-    "/help                     顯示指令說明\n"
-    "/quit                     登出並離開\n"
-    "其他文字                   發送到目前的聊天室\n"
-    "//文字                     發送以 / 開頭的文字\n";
+    "/list [keyword]             List public rooms\n"
+    "/create <name> [password]   Create a room (providing a password makes it private)\n"
+    "/join <name> [password]     Join and switch to a room\n"
+    "/leave                      Leave the current room\n"
+    "/history [count]            Reload history for the current room (1-200)\n"
+    "/help                       Show command help\n"
+    "/quit                       Log out and exit\n"
+    "<text>                      Send message to the current room\n"
+    "//<text>                    Send text starting with /\n";
 
 const char *cmd_help_text(void) {
     return HELP;
@@ -48,17 +48,17 @@ static void set_error(Command *out, const char *msg) {
 
 static void usage_error(Command *out, const CmdSpec *spec) {
     out->kind = CMD_ERROR;
-    snprintf(out->error, sizeof out->error, "用法：%s", spec->usage);
+    snprintf(out->error, sizeof out->error, "Usage: %s", spec->usage);
 }
 
 /* Copies s into dst (capacity max + 1). Returns 0, or -1 after setting a
- * "<label>過長" error. */
+ * "<label> is too long" error. */
 static int copy_arg(Command *out, char *dst, const char *s, size_t max,
                     const char *label) {
     size_t n = strlen(s);
     if (n > max) {
         out->kind = CMD_ERROR;
-        snprintf(out->error, sizeof out->error, "%s過長（上限 %zu bytes）",
+        snprintf(out->error, sizeof out->error, "%s is too long (max %zu bytes)",
                  label, max);
         return -1;
     }
@@ -101,7 +101,7 @@ static void parse_command(char *line, Command *out) {
     if (spec == NULL) {
         out->kind = CMD_ERROR;
         snprintf(out->error, sizeof out->error,
-                 "未知指令：%.64s（輸入 /help 查看指令）", name);
+                 "Unknown command: %.64s (type /help for commands)", name);
         return;
     }
     if (argc < spec->min_args || argc > spec->max_args) {
@@ -113,20 +113,14 @@ static void parse_command(char *line, Command *out) {
     switch (spec->kind) {
     case CMD_LIST:
         if (argc == 1) {
-            copy_arg(out, out->text, args[0], CLI_KEYWORD_MAX, "關鍵字");
+            copy_arg(out, out->text, args[0], CLI_KEYWORD_MAX, "Keyword");
         }
         break;
     case CMD_CREATE:
-        if (copy_arg(out, out->text, args[0], CLI_ROOM_NAME_MAX, "房名") == 0 &&
-            argc == 2) {
-            copy_arg(out, out->password, args[1], CLI_ROOM_PASS_MAX, "密碼");
-        }
-        break;
     case CMD_JOIN:
-        if (parse_num(args[0], 1, 0xFFFFFFFFULL, &out->number) != 0) {
-            usage_error(out, spec);
-        } else if (argc == 2) {
-            copy_arg(out, out->password, args[1], CLI_ROOM_PASS_MAX, "密碼");
+        if (copy_arg(out, out->text, args[0], CLI_ROOM_NAME_MAX, "Room name") == 0 &&
+            argc == 2) {
+            copy_arg(out, out->password, args[1], CLI_ROOM_PASS_MAX, "Password");
         }
         break;
     case CMD_HISTORY:
@@ -161,7 +155,7 @@ void cmd_parse(const char *line, Command *out) {
     const char *body = (line[0] == '/' && !is_cmd) ? line + 1 : line;
     size_t body_len = n - (size_t)(body - line);
     if (body_len > CLI_CONTENT_MAX) {
-        set_error(out, is_cmd ? "指令過長" : "訊息過長（上限 4096 bytes）");
+        set_error(out, is_cmd ? "Command is too long" : "Message is too long (max 4096 bytes)");
         return;
     }
 

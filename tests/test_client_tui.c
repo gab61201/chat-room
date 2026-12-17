@@ -90,7 +90,14 @@ static void fake_server(int lfd, Script script) {
         _exit(0);
     }
 
-    int n = expect_op(fd, OP_ROOM_JOIN_REQ, &h, buf, sizeof buf, 11);
+    expect_op(fd, OP_ROOM_LIST_REQ, &h, buf, sizeof buf, 11);
+    const uint8_t list[] = {
+        0, 0, 0, 0, 0, 1,
+        0, 0, 0, 7, 0, 5, 'l', 'o', 'b', 'b', 'y', 0, 0, 0, 2, 0
+    };
+    net_send_packet(fd, OP_ROOM_LIST_RESP, h.seq, list, sizeof list);
+
+    int n = expect_op(fd, OP_ROOM_JOIN_REQ, &h, buf, sizeof buf, 18);
     const uint8_t room7[] = {0, 0, 0, 7};
     if (n < 4 || memcmp(buf, room7, 4) != 0) {
         _exit(12);
@@ -225,9 +232,9 @@ static void dump_on_fail(int ok, const Term *t) {
 }
 
 static void login(Term *t) {
-    dump_on_fail(term_wait(t, 0, "帳號", 5000), t);
+    dump_on_fail(term_wait(t, 0, "Account", 5000), t);
     term_type(t, "alice\n");
-    dump_on_fail(term_wait(t, 0, "密碼", 5000), t);
+    dump_on_fail(term_wait(t, 0, "Password", 5000), t);
     term_type(t, "secret\n");
 }
 
@@ -241,10 +248,10 @@ static void test_chat_session(void) {
     login(t);
 
     /* the chat screen is up: status line shows we are in no room */
-    dump_on_fail(term_wait(t, 0, "未加入聊天室", 5000), t);
+    dump_on_fail(term_wait(t, 0, "No room joined", 5000), t);
 
     size_t mark = t->len;
-    term_type(t, "/join 7\r");
+    term_type(t, "/join lobby\r");
     dump_on_fail(term_wait(t, mark, "early-msg", 5000), t);
 
     mark = t->len;
@@ -269,10 +276,10 @@ static void test_ctrl_c_quits(void) {
     Term *t = &g_term;
     term_start(t, port);
     login(t);
-    dump_on_fail(term_wait(t, 0, "未加入聊天室", 5000), t);
+    dump_on_fail(term_wait(t, 0, "No room joined", 5000), t);
     term_type(t, "\x03");
     assert(term_finish(t) == 0);
-    /* the server wanted ROOM_JOIN but got LOGOUT */
+    /* the server wanted ROOM_LIST but got LOGOUT */
     assert(server_result(srv) == 11);
 }
 
@@ -282,15 +289,14 @@ static void test_server_hangup(void) {
     Term *t = &g_term;
     term_start(t, port);
     login(t);
-    dump_on_fail(term_wait(t, 0, "按任意鍵離開", 5000), t);
+    dump_on_fail(term_wait(t, 0, "press any key to exit", 5000), t);
     term_type(t, "x");
     int code = term_finish(t);
     if (code != 3) {
         dump_on_fail(0, t);
     }
-    dump_on_fail(memmem(t->out, t->len, "與伺服器的連線中斷：伺服器關閉了連線",
-                        strlen("與伺服器的連線中斷：伺服器關閉了連線")) != NULL,
-                 t);
+    const char *want = "Disconnected from server: Server closed the connection";
+    dump_on_fail(memmem(t->out, t->len, want, strlen(want)) != NULL, t);
     assert(server_result(srv) == 0);
 }
 

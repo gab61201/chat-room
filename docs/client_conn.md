@@ -181,24 +181,25 @@ loop:
 
 ### 5.1 給使用者看的文字
 
-`cli_status_text(status)` 與 `cli_error_text(rc)` 回傳繁體中文說明，CLI 與聊天畫面共用，
+`cli_status_text(status)` 與 `cli_error_text(rc)` 回傳英文說明，CLI 與聊天畫面共用，
 同一個錯誤在兩處顯示的文字一致。
 
 | status | 文字 |
 |---|---|
-| 1 | 帳號或密碼錯誤 |
-| 2 | 帳號已被使用 |
-| 3 | 帳號因連續登入失敗暫時封鎖，請稍後再試 |
-| 4 | 聊天室名稱已被使用 |
-| 5 | 聊天室不存在 |
-| 6 | 這是私人聊天室，需要密碼 |
-| 7 | 聊天室密碼錯誤 |
-| 8 | 尚未加入這個聊天室 |
-| 9 | 輸入格式不正確 |
-| 10 | 伺服器內部錯誤 |
+| 1 | Invalid account or password |
+| 2 | Account already exists |
+| 3 | Account temporarily locked due to too many failed logins; please try again later |
+| 4 | Room name already exists |
+| 5 | Room does not exist |
+| 6 | This is a private room; password required |
+| 7 | Incorrect room password |
+| 8 | You are not in this room |
+| 9 | Invalid input format |
+| 10 | Internal server error |
 
-`CliError` 依序為：輸入不符合規格、無法連線到伺服器、等待伺服器回應逾時、伺服器關閉了
-連線、收到無法解析的伺服器回應、伺服器錯誤、網路錯誤。`0`、未知值回 `NULL`。
+`CliError` 依序為：`Invalid argument`、`Unable to connect to server`、
+`Timed out waiting for server response`、`Server closed the connection`、
+`Received malformed server response`、`Server error`、`Network error`。`0`、未知值回 `NULL`。
 
 ---
 

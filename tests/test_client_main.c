@@ -241,7 +241,7 @@ static void test_usage_errors(void) {
     const char *unknown[] = {"-x", NULL};
     run_client(unknown, "", &r);
     assert(r.exit_code == 2);
-    assert(strstr(r.err, "用法") != NULL);
+    assert(strstr(r.err, "Usage:") != NULL);
 
     const char *bad_port[] = {"-p", "0", NULL};
     run_client(bad_port, "", &r);
@@ -258,7 +258,7 @@ static void test_usage_errors(void) {
     const char *both[] = {"-r", "-l", NULL};
     run_client(both, "", &r);
     assert(r.exit_code == 2);
-    assert(strstr(r.err, "用法") != NULL);
+    assert(strstr(r.err, "Usage:") != NULL);
 }
 
 static void test_unreachable_server(void) {
@@ -286,9 +286,9 @@ static void test_status_query(void) {
     run_client(args, "", &r);
     reap(fake);
     assert(r.exit_code == 0);
-    assert(strstr(r.out, "線上人數：3\n") != NULL);
-    assert(strstr(r.out, "聊天室數：2\n") != NULL);
-    assert(strstr(r.out, "總請求數：4294967301\n") != NULL);
+    assert(strstr(r.out, "Online users: 3\n") != NULL);
+    assert(strstr(r.out, "Total rooms: 2\n") != NULL);
+    assert(strstr(r.out, "Total requests: 4294967301\n") != NULL);
 }
 
 static void test_status_query_server_error(void) {
@@ -302,7 +302,7 @@ static void test_status_query_server_error(void) {
     run_client(args, "", &r);
     reap(fake);
     assert(r.exit_code == 3);
-    assert(strstr(r.err, "伺服器錯誤 5：not implemented") != NULL);
+    assert(strstr(r.err, "Server error 5: not implemented") != NULL);
 }
 
 /* Local input checks fail before connecting: point at an unreachable
@@ -353,21 +353,21 @@ static void test_register_and_login_real_server(void) {
     /* CRLF line endings are accepted too */
     run_client(reg, "carol\r\npw1234\r\npw1234\r\nCarol\r\n", &r);
     assert(r.exit_code == 0);
-    assert(strstr(r.out, "註冊成功：user_id = ") != NULL);
+    assert(strstr(r.out, "Registration succeeded: user_id = ") != NULL);
 
     run_client(reg, "carol\npw1234\npw1234\nCarol\n", &r);
     assert(r.exit_code == 1);
-    assert(strstr(r.err, "帳號已被使用") != NULL);
+    assert(strstr(r.err, "Account already exists") != NULL);
 
     run_client(login, "carol\npw1234\n", &r);
     assert(r.exit_code == 0);
-    assert(strstr(r.out, "登入成功：Carol（user_id = ") != NULL);
+    assert(strstr(r.out, "Login succeeded: Carol (user_id = ") != NULL);
     /* prompts go to stderr, never stdout */
-    assert(strstr(r.out, "密碼") == NULL);
+    assert(strstr(r.out, "Password") == NULL);
 
     run_client(login, "carol\nwrong\n", &r);
     assert(r.exit_code == 1);
-    assert(strstr(r.err, "帳號或密碼錯誤") != NULL);
+    assert(strstr(r.err, "Invalid account or password") != NULL);
 
     stop_server();
 }

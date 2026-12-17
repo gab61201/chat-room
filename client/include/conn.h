@@ -78,11 +78,11 @@ int cli_server_info(CliConn *c, CliServerInfo *out);
  * Returns CLI_OK or a negative CliError; c is closed either way. */
 int cli_logout(CliConn *c);
 
-/* User-facing text (zh-TW) for a business status (packet.md §4.8);
+/* User-facing text (English) for a business status (packet.md §4.8);
  * NULL for 0 or an unknown status. */
 const char *cli_status_text(int status);
 
-/* User-facing text (zh-TW) for a CliError; NULL for CLI_OK or an unknown
+/* User-facing text (English) for a CliError; NULL for CLI_OK or an unknown
  * code. CLI_ERR_SERVER details live in last_err_code / last_err_msg. */
 const char *cli_error_text(int rc);
 

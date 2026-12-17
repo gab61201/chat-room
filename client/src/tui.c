@@ -86,14 +86,14 @@ static void draw(App *a, const TuiInput *in, int disconnected) {
     attron(A_REVERSE);
     mvhline(0, 0, ' ', COLS);
     if (disconnected) {
-        mvprintw(0, 0, " chat-room │ 連線中斷，按任意鍵離開");
+        mvprintw(0, 0, " chat-room │ Disconnected, press any key to exit");
     } else {
         uint32_t room = app_room(a);
         if (room != 0) {
-            mvprintw(0, 0, " chat-room │ %s │ #%u", a->username,
-                     (unsigned)room);
+            mvprintw(0, 0, " chat-room │ %s │ %s", a->username,
+                     app_room_name(a));
         } else {
-            mvprintw(0, 0, " chat-room │ %s │ 未加入聊天室", a->username);
+            mvprintw(0, 0, " chat-room │ %s │ No room joined", a->username);
         }
     }
     attroff(A_REVERSE);
