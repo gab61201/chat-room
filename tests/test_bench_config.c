@@ -12,6 +12,7 @@ static void test_defaults(void) {
     assert(cfg.port == BENCH_DEFAULT_PORT);
     assert(cfg.n_clients == BENCH_DEFAULT_CLIENTS);
     assert(cfg.msgs_per_client == BENCH_DEFAULT_MSGS);
+    assert(cfg.msgs_per_client == 1);
     assert(cfg.timeout_ms == BENCH_DEFAULT_TIMEOUT_MS);
 }
 

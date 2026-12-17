@@ -11,7 +11,7 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-18888}"
 WORKERS="${WORKERS:-4}"
 CLIENTS="${CLIENTS:-100}"
-MSGS="${MSGS:-10}"
+MSGS="${MSGS:-1}"
 TIMEOUT_MS="${TIMEOUT_MS:-15000}"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"

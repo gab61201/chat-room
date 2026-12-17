@@ -9,7 +9,7 @@
 | 模組 | 檔案 | 職責 |
 |---|---|---|
 | `bench_stats` | `bench/include/bench_stats.h`, `bench/src/stats.c` | 延遲百分位（min/avg/p50/p95/p99/max）與吞吐量計算 |
-| `bench_config` | `bench/include/bench_config.h`, `bench/src/config.c` | CLI 參數解析與範圍驗證（預設 `-n 100 -m 10`） |
+| `bench_config` | `bench/include/bench_config.h`, `bench/src/config.c` | CLI 參數解析與範圍驗證（預設 `-n 100 -m 1`） |
 | `bench_worker` | `bench/include/bench_worker.h`, `bench/src/worker.c` | 單一壓測 client 執行緒（連線、登入、入房、Barrier 同步、送訊息量測 RTT、登出） |
 | `chat-bench` | `bench/src/main.c` | 測試房間初始化、建立 N 條執行緒、查詢 SHM 併發證明、彙總與輸出報表 |
 
@@ -57,7 +57,7 @@ typedef struct {
     const char *host;     /* 預設 "127.0.0.1" */
     uint16_t port;        /* 1–65535，預設 8888 */
     int n_clients;        /* 1–1000，預設 100 */
-    int msgs_per_client;  /* 1–10000，預設 10 */
+    int msgs_per_client;  /* 1–10000，預設 1 */
     int timeout_ms;       /* 100–60000，預設 10000 */
 } BenchConfig;
 
@@ -97,7 +97,7 @@ void *bench_worker_run(void *arg);
 ### 一鍵自動化腳本（自動啟動既有 `chat-server` → 執行壓測 → 優雅關閉）
 
 ```bash
-# 預設：4 Worker、100 併發執行緒 × 每連線 10 則訊息
+# 預設：4 Worker、100 併發執行緒 × 每連線 1 則訊息
 make stress
 # 或直接執行腳本並以環境變數調整參數
 CLIENTS=200 MSGS=20 WORKERS=4 ./scripts/stress_test.sh
