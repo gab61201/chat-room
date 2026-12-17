@@ -79,6 +79,9 @@ fork」與 signal mask 污染問題。Makefile 讓 `test_server_main` 依賴
 
 ## 5. 取捨
 
+- **黑箱測試可讀 DB**：`test_server_main` 只為了「SIGTERM 後讀回已落盤的歷史」才連結
+  `server_db.o` 與 vendored sqlite（純讀，與 master_run 的 signalfd 無關，不破壞下一點的
+  隔離）；仍不連結 master / worker 物件。
 - **exec 黑箱而非 link 測試**：master_run 的 signalfd 會 process-wide 擋
   SIGINT/SIGTERM，在測試 process 內跑會污染其餘測試的信號環境；子行程隔
   離最乾淨，代價是測試稍慢（~百毫秒級）。

@@ -115,11 +115,17 @@ close_connection(fd)：close(fd) → session_remove_fd() →
 7. **註冊端到端**：派發 fd → client 送 `OP_REGISTER_REQ` → 收到
    `OP_REGISTER_RESP(status=OK, user_id=1)`。
 8. **登入端到端 + 授权路由**：注册→登入收 `OP_LOGIN_RESP(OK, username)`；
-   再送 `OP_ROOM_LIST_REQ` → `OP_ERROR_RESP(INTERNAL_ERROR)`（已登入未實做）。
+   再送 server 專屬的 `OP_MSG_PUSH` → `OP_ERROR_RESP(INTERNAL_ERROR)`（已登入但不處理）。
 9. **垃圾位元組**：送非封包位元組 → 收到 `OP_ERROR_RESP(PROTO_ERR)`，
    隨後 EOF（Worker 關線）；Master 端收到關闭回報 count=1。
 10. 舊 slice 5 语义更新：client 送垃圾後，除了關闭回報，現在多一個
     ERROR_RESP——斷言两者都發生。
+
+11. **垃圾輸入測試不回 PONG**（feat/server）：slice 5 與 slice 9 的測試改用
+    `recv_response_quiet`——只跳過探測 PING、不回 PONG。Worker 處理完垃圾封包
+    就關線，若測試端此時才回 PONG，會打到已關閉的連線（EPIPE），或觸發 RST 讓
+    最後的 EOF 讀取變成 `ECONNRESET`，造成隨機失敗。這兩個測試本就不驗證心跳
+    回應，故不回 PONG 不改變驗證目標。修正後連跑 40 次無失敗。
 
 > 旧 slice 1-4、6 不送業務封包，行为不变，仅 `fork_worker` 接線更新。
 

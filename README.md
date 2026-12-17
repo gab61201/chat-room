@@ -96,3 +96,8 @@ make test
 # 清除建置產物
 make clean
 ```
+
+Makefile 以 `-MMD -MP` 追蹤標頭檔依賴（`build/*.d`）：修改標頭檔中的結構（例如被 `Worker`
+內嵌的 `DispatchCtx`）會自動重編所有包含它的物件。曾因缺少這項追蹤，`worker.o` 沒重編而與
+新編的測試對 `Worker` 欄位位移不一致，造成 `test_worker` 的心跳測試讀到預設的 30 秒間隔而
+卡住；遇到來路不明的失敗時仍可先 `make clean`。

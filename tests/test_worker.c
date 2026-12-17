@@ -69,6 +69,8 @@ static pid_t fork_worker(int own_fd, int other_fd) {
         Worker w;
         DispatchCtx ctx;
         ctx.client_fd = -1;
+    ctx.writer_fd = -1;
+    ctx.bcast_fd = -1;
         ctx.db = cdb;
         ctx.shm = g_shm;      /* inherited mapping of the same region */
         ctx.sessions = &w.sessions; /* worker_start fills this table in */
@@ -176,6 +178,21 @@ static int recv_response(int fd, PacketHeader *hdr, uint8_t *payload,
     }
 }
 
+/* Like recv_response, but never answers a PING. For connections the Worker
+ * is about to hang up (garbage input): a PONG sent after the Worker has
+ * closed would hit a dead socket (EPIPE) or trigger an RST that turns the
+ * final EOF read into ECONNRESET. */
+static int recv_response_quiet(int fd, PacketHeader *hdr, uint8_t *payload,
+                               size_t cap) {
+    for (;;) {
+        int n = net_recv_packet(fd, hdr, payload, cap);
+        assert(n >= 0);
+        if (hdr->opcode != OP_PING) {
+            return n;
+        }
+    }
+}
+
 /* --- in-process worker (pthread) for business-path tests --- */
 
 typedef struct {
@@ -197,6 +214,8 @@ static void inproc_start(InProc *p) {
 
     DispatchCtx ctx;
     ctx.client_fd = -1;
+    ctx.writer_fd = -1;
+    ctx.bcast_fd = -1;
     ctx.db = g_db;
     ctx.shm = g_shm;
     ctx.sessions = &p->w.sessions; /* must match the worker's own table */
@@ -252,6 +271,8 @@ static void test_stop_releases_fds_and_is_idempotent(void) {
     Worker w;
     DispatchCtx ctx;
     ctx.client_fd = -1;
+    ctx.writer_fd = -1;
+    ctx.bcast_fd = -1;
     ctx.db = g_db;
     ctx.shm = g_shm;
     ctx.sessions = &w.sessions;
@@ -315,7 +336,7 @@ static void test_garbage_header_proto_err_then_notify(void) {
      * Skip the immediate first probe if it races ahead. */
     PacketHeader hdr;
     uint8_t resp[256];
-    int n = recv_response(client[1], &hdr, resp, sizeof(resp));
+    int n = recv_response_quiet(client[1], &hdr, resp, sizeof(resp));
     assert(n > 0 || hdr.opcode == OP_ERROR_RESP);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(hdr.seq == 0);
@@ -440,7 +461,7 @@ static void test_login_e2e_then_auth_routing(void) {
     assert(ulen == 5 && memcmp(resp + 8, "Carol", 5) == 0);
 
     /* logged in but unimplemented op: INTERNAL_ERROR, connection kept */
-    send_pkt(client[1], OP_ROOM_LIST_REQ, 3, NULL, 0);
+    send_pkt(client[1], OP_MSG_PUSH, 3, NULL, 0); /* server-only opcode */
     assert(recv_response(client[1], &hdr, resp, sizeof(resp)) > 0);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(hdr.seq == 3);
@@ -470,7 +491,7 @@ static void test_garbage_e2e(void) {
 
     PacketHeader hdr;
     uint8_t resp[256];
-    int got = recv_response(client[1], &hdr, resp, sizeof(resp));
+    int got = recv_response_quiet(client[1], &hdr, resp, sizeof(resp));
     assert(got > 0);
     assert(hdr.opcode == OP_ERROR_RESP);
     assert(rd_u16(resp) == 1); /* PROTO_ERR */
@@ -613,6 +634,8 @@ static void test_sessions_mismatch_rejected(void) {
     Worker other;
     DispatchCtx ctx;
     ctx.client_fd = -1;
+    ctx.writer_fd = -1;
+    ctx.bcast_fd = -1;
     ctx.db = g_db;
     ctx.shm = g_shm;
     ctx.sessions = &other.sessions; /* a different table than the Worker's */

@@ -38,6 +38,15 @@ typedef struct {
     int listen_paused;          /* listen_fd removed from epoll: all workers at cap */
     unsigned char *uds_rx;      /* n_workers * MASTER_UDS_RX_CAP bytes */
     size_t *uds_rxlen;          /* n_workers: unread bytes per Worker UDS */
+
+    /* --- Writer process (docs/writer.md §8) --- */
+    pid_t writer_pid;           /* -1 when no Writer was forked */
+    int writer_fd;              /* Master's copy of the queue send end; closed
+                                 * once every Worker is forked; -1 otherwise */
+
+    /* --- broadcast channels (docs/broadcast.md) --- */
+    int *worker_bcast;          /* n_workers master-end SEQPACKET fds (-1 once
+                                 * closed) */
 } Master;
 
 /* Creates the listen socket (SO_REUSEADDR), the shared-memory region
@@ -62,6 +71,13 @@ int master_start(const char *host, uint16_t port, int n_workers,
  * Returns the worker index, or -1 when every alive worker is at
  * per_worker_cap (stop dispatching; the listen backlog absorbs new
  * connections, §2.5) or no worker is alive. */
+/* Relay one broadcast datagram received from Worker `from_idx` to every other
+ * alive Worker (MSG_DONTWAIT: a full channel drops the datagram for that
+ * Worker, the Master never blocks). Returns the number of Workers it was
+ * delivered to. */
+int master_relay_broadcast(const Master *m, int from_idx,
+                           const uint8_t *buf, size_t len);
+
 int master_pick_worker(const Master *m);
 
 /* Runs the epoll loop: accepts incoming connections and dispatches each

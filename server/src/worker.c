@@ -58,6 +58,20 @@ int worker_start(int uds_fd, DispatchCtx *biz, Worker *out) {
         return err != 0 ? -err : -ENOMEM;
     }
 
+    /* Broadcast channel (docs/broadcast.md): ownership of biz->bcast_fd also
+     * transfers to the Worker. */
+    if (biz->bcast_fd >= 0) {
+        ev.data.fd = biz->bcast_fd;
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, biz->bcast_fd, &ev) < 0) {
+            int err = errno;
+            close(epfd);
+            close(uds_fd);
+            close(biz->bcast_fd);
+            session_table_destroy(&out->sessions);
+            return -err;
+        }
+    }
+
     out->uds_fd = uds_fd;
     out->epfd = epfd;
     out->biz = *biz; /* copy by value: the caller's ctx may be a local */
@@ -124,6 +138,24 @@ static int worker_handle_uds(Worker *w) {
         return -err;
     }
     return 0;
+}
+
+/* A broadcast datagram from the Master: push it to our local room members
+ * (docs/broadcast.md). Bounded batch per wakeup. On EOF the Master is gone:
+ * stop watching the channel; the control UDS drives the actual shutdown. */
+static void worker_handle_bcast(Worker *w) {
+    static uint8_t buf[IPC_BCAST_MAX];
+    for (int k = 0; k < 16; k++) {
+        ssize_t r = recv(w->biz.bcast_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (r < 0) return; /* EAGAIN (drained) or transient error */
+        if (r == 0) {
+            epoll_ctl(w->epfd, EPOLL_CTL_DEL, w->biz.bcast_fd, NULL);
+            close(w->biz.bcast_fd);
+            w->biz.bcast_fd = -1;
+            return;
+        }
+        dispatch_deliver_push(&w->biz, buf, (uint32_t)r);
+    }
 }
 
 /* Report `count` closed connections to the Master (docs/server.md §2.4
@@ -286,6 +318,11 @@ int worker_run(Worker *w) {
         for (int i = 0; i < n; i++) {
             int fd = evs[i].data.fd;
 
+            if (w->biz.bcast_fd >= 0 && fd == w->biz.bcast_fd) {
+                worker_handle_bcast(w);
+                continue;
+            }
+
             if (fd == w->uds_fd) {
                 int rc = worker_handle_uds(w);
                 if (rc == 1) return 0;  /* Master channel EOF */
@@ -311,6 +348,10 @@ void worker_stop(Worker *w) {
     if (w->uds_fd >= 0) {
         close(w->uds_fd);
         w->uds_fd = -1;
+    }
+    if (w->biz.bcast_fd >= 0) {
+        close(w->biz.bcast_fd);
+        w->biz.bcast_fd = -1;
     }
     session_table_destroy(&w->sessions);
 }

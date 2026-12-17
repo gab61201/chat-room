@@ -43,6 +43,18 @@ client ──TCP──> Master.accept() ──SCM_RIGHTS(fd)──> Worker_i
 4. `fork()` 出 N 個 Worker 與 1 個 Writer；子行程關掉不屬於自己的 fd。
 5. 進入 Master 的 `epoll` 迴圈，只監看 `listen_fd`、N 個 UDS、signal fd。
 
+**啟動播種（feat/server 4c）**：`master_start()` 在 `shm_create` 之後、fork Worker
+**之前**，短暫開一條 DB 連線（`MASTER_DB_PATH`），`db_init_schema` 後以
+`db_count_rooms` 取得既有房間數寫入 `shm->total_rooms`，隨即關閉。這是「Master
+不碰 SQLite」的**唯一例外**：只發生在啟動、尚無任何連線與 Worker 時，且連線在
+fork 前已關閉（SQLite 連線不可跨 fork 持有），Master 執行期仍不持有 DB。播種
+失敗（DB 開不了）讓 `master_start` 回 `-EIO`，因為 Worker 也會因同一原因無法
+啟動。伺服器重啟後 `OP_SERVER_INFO_RESP.total_rooms` 因此與 DB 一致。
+
+**Writer 行程（feat/server 6c-2）**：`master_start()` 在 fork Worker 之前先 fork Writer，
+並建立 Worker 共用的 `SOCK_SEQPACKET` 佇列；`master_stop()` 先回收 Worker、再讓 Writer
+見 EOF 排空後回收。fork／關閉順序與限制見 [writer.md](writer.md) §8。
+
 **實做狀態**：`server/src/master.c` 已提供 `master_start()` / `master_pick_worker()` /
 `master_run()` / `master_stop()`（`tests/test_master.c`）：listen socket、`signalfd(SIGINT|SIGTERM)` +
 epoll 迴圈、收 signal 後 graceful shutdown（退場前 drain signalfd：Linux 在 close 時會把未讀
@@ -350,6 +362,10 @@ UDS fd 確實成為瓶頸再改；現在就上 C 的 N² mesh 屬於過度設計
 - Writer 收集佇列，湊滿 **N 則**或等滿 **T 毫秒**（先到先算）後，以單一交易
   `BEGIN; INSERT × batch; COMMIT`，一次 fsync 吞一批。
 
+> **實做（feat/server 6b）**：Writer 迴圈與 IPC 形式（單一共用
+> `SOCK_SEQPACKET` socketpair）見 [writer.md](writer.md)。佇列上限實際由 socket 緩衝
+> （位元組）決定，不是 10,000 則；Writer 退出策略定案為「清空佇列才退出」（§7 #6）。
+
 ### 5.3 參數（預設值，實做時可調）
 
 | 參數 | 預設 | 說明 |
@@ -386,6 +402,10 @@ UDS fd 確實成為瓶頸再改；現在就上 C 的 N² mesh 屬於過度設計
 - **Graceful Shutdown**：Master 攔截 `SIGINT` / `SIGTERM`，停止接收新連線、通知 Worker
   關閉退出、`waitpid()` 回收子行程並 `shm_unlink()` 釋放 IPC 資源。
   Writer 退出前需把佇列殘留訊息 flush 完，否則丟掉一整個 crash window。
+  **已實做**（writer.md §8.2、§9）：順序為 Worker 全數回收 → 送端全關 → Writer 見 EOF
+  排空佇列（不限批次數與時間）→ 退出，Master 阻塞回收它；因此任何已被 ACK 的訊息在
+  graceful shutdown 後都在 DB 裡。ACK 前尚在 Worker 內、未入佇列的訊息不在保證內
+  （client 沒收到 ACK，視為失敗）。
 - **Keep-Alive / Heartbeat**：server 主動送 `OP_PING`、client 回 `OP_PONG`，超時清理
   session（§3.3）；client 側另有 idle 讀超時（§3.4）。
 - **Timeout Handling**：`net_set_timeout()` 提供 `SO_RCVTIMEO` / `SO_SNDTIMEO`，避免慢速
@@ -405,7 +425,7 @@ UDS fd 確實成為瓶頸再改；現在就上 C 的 N² mesh 屬於過度設計
 | 3 | Worker 數 N 與每 Worker 連線上限 | §1 / §2.4 | **已定案**：N = CPU 核心數（可由啟動參數覆蓋）；per_worker_cap = `min(4096, RLIMIT_NOFILE − 32)`，4096 為 bench 前安全值，最終值待 `chat-bench` 扫参复核（見 §2.5） |
 | 4 | 心跳參數最終值 | §3.3 | 30 s / 2 次為預設，需配合 `chat-bench` 的 idle 場景驗證 |
 | 5 | 死連線是否廣播「某某離線」 | §3.3 | 預設不廣播；若產品要求實時成員數則需改 |
-| 6 | Writer 退出時的 flush 策略 | §6 | 需定是「清空佇列才退出」還是「限時 flush」 |
+| 6 | Writer 退出時的 flush 策略 | §6 | **已定案**：清空佇列才退出（EOF 後 flush 殘批再回傳，見 writer.md §5） |
 | 7 | 封鎖表的封鎖時長與解鎖方式 | §4.1 | **已定案**：以 account id 為 key，封鎖 60 秒後由 `shm_is_blocked` 惰性清除（見 [shm.md](shm.md) §4） |
 | 8 | SQLite 的 `synchronous` 模式 | §5.4 | `NORMAL` 與 `FULL` 的 durability / 吞吐取捨待實測決定 |
 | 9 | 派工選擇規則 | §2.6 | **已定案**：least-assigned（挑 `assigned[i]` 最小 + 輪詢指標 tie-break）；冷啟動等價純輪詢，配額檢查退化為 `min >= cap` |
