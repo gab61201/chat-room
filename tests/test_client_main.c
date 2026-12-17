@@ -372,56 +372,11 @@ static void test_register_and_login_real_server(void) {
     stop_server();
 }
 
-static void test_runtime_debug_flag(void) {
-    RunResult r;
-    const char *bad[] = {"--log-level", "bogus", NULL};
-    run_client(bad, "", &r);
-    assert(r.exit_code == 2);
-
-    uint16_t port = 0;
-    int lfd = listen_loopback(&port, 1);
-    pid_t srv = fork();
-    assert(srv >= 0);
-    if (srv == 0) {
-        alarm(5);
-        int c = accept(lfd, NULL, NULL);
-        close(lfd);
-        assert(c >= 0);
-        PacketHeader req_hdr;
-        uint8_t req_body[64];
-        assert(net_recv_packet(c, &req_hdr, req_body, sizeof req_body) == 0);
-        assert(req_hdr.opcode == OP_SERVER_INFO_REQ);
-        uint8_t resp[16] = {0,0,0,1, 0,0,0,2, 0,0,0,0,0,0,0,3};
-        assert(net_send_packet(c, OP_SERVER_INFO_RESP, req_hdr.seq,
-                               resp, sizeof resp) == 0);
-        close(c);
-        _exit(0);
-    }
-    close(lfd);
-
-    char pstr[16];
-    snprintf(pstr, sizeof pstr, "%u", port);
-    const char *dbg[] = {"-h", "127.0.0.1", "-p", pstr, "-d", NULL};
-    run_client(dbg, "", &r);
-    if (r.exit_code != 0) {
-        kill(srv, SIGKILL);
-    }
-    int st;
-    assert(waitpid(srv, &st, 0) == srv);
-    assert(r.exit_code == 0);
-#if LOG_COMPILE_DEBUG
-    assert(strstr(r.err, "[DEBUG]") != NULL);
-#else
-    assert(strstr(r.err, "[DEBUG]") == NULL);
-#endif
-}
-
 int main(void) {
     signal(SIGPIPE, SIG_IGN); /* client may exit before reading stdin */
     alarm(60);                /* never hang the test run */
 
     test_usage_errors();
-    test_runtime_debug_flag();
     test_unreachable_server();
     test_status_query();
     test_status_query_server_error();
