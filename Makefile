@@ -31,11 +31,11 @@ SERVER_TEST_LDLIBS := $(LIB_LINK) -lcrypt -lm -ldl -pthread
 CLIENT_SRCS := client/src/conn.c client/src/prompt.c client/src/link.c client/src/chat.c client/src/command.c client/src/app.c client/src/tui_text.c client/src/tui.c
 CLIENT_OBJS := $(patsubst client/src/%.c,$(BUILD_DIR)/client_%.o,$(CLIENT_SRCS))
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_link $(BUILD_DIR)/test_chat $(BUILD_DIR)/test_command $(BUILD_DIR)/test_app $(BUILD_DIR)/test_tui_text $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_writer $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main $(BUILD_DIR)/test_client_tui
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_link $(BUILD_DIR)/test_chat $(BUILD_DIR)/test_command $(BUILD_DIR)/test_app $(BUILD_DIR)/test_tui_text $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_writer $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main $(BUILD_DIR)/test_client_tui $(BUILD_DIR)/test_bench_stats $(BUILD_DIR)/test_bench_main
 
 .PHONY: all test clean
 
-all: $(LIB_NAME) $(BUILD_DIR)/chat-server $(BUILD_DIR)/chat-room
+all: $(LIB_NAME) $(BUILD_DIR)/chat-server $(BUILD_DIR)/chat-room $(BUILD_DIR)/chat-bench
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -127,6 +127,19 @@ $(BUILD_DIR)/test_writer: tests/test_writer.c $(BUILD_DIR)/server_writer.o $(BUI
 $(BUILD_DIR)/chat-server: server/src/main.c $(SERVER_TEST_OBJS) $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(SERVER_TEST_OBJS) $(LDFLAGS) $(SERVER_TEST_LDLIBS) -o $@
 
+# Stress test tool (dynamically linked against libchatnet.so).
+$(BUILD_DIR)/bench_stats.o: bench/src/stats.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Ibench/include -c $< -o $@
+
+$(BUILD_DIR)/chat-bench: bench/src/main.c $(BUILD_DIR)/bench_stats.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ibench/include $< $(BUILD_DIR)/bench_stats.o $(LIB_LINK) $(LDFLAGS) -lm -pthread -o $@
+
+$(BUILD_DIR)/test_bench_stats: tests/test_bench_stats.c $(BUILD_DIR)/bench_stats.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ibench/include $< $(BUILD_DIR)/bench_stats.o $(LDFLAGS) -lm -o $@
+
+$(BUILD_DIR)/test_bench_main: tests/test_bench_main.c $(BUILD_DIR)/chat-bench $(BUILD_DIR)/chat-server | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
 # Black-box integration test: execs the real binary, links only libchatnet.so.
 $(BUILD_DIR)/test_server_main: tests/test_server_main.c $(BUILD_DIR)/chat-server $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iserver/include -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/server_db.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_LINK) $(LDFLAGS) -lcrypt -lm -ldl -o $@
@@ -153,6 +166,8 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_server_main
 	./$(BUILD_DIR)/test_client_main
 	./$(BUILD_DIR)/test_client_tui
+	./$(BUILD_DIR)/test_bench_stats
+	./$(BUILD_DIR)/test_bench_main
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -54,7 +54,7 @@ flowchart TB
 | `server/` | `chat-server` | 開發中 | Master-Worker 多行程架構、IPC 同步、業務邏輯（註冊/登入/心跳）已完成；Writer 批次落盤與聊天室業務待實做 |
 | `third_party/sqlite/` | — | 已 vendored | SQLite 3.50.4 amalgamation（零系統依賴建置，見 docs/db.md §2.1） |
 | `client/` | `chat-room` | 已完成 | CLI 入口（狀態查詢、`-r` 註冊、`-l` 登入）與登入後的 ncurses 聊天畫面；聊天室與訊息功能需 server 端實做對應 opcode |
-| `bench/` | `chat-bench` | 規劃中 | 多執行緒壓測工具（≥ 100 連線，統計 req/s 與 avg/p50/p95/p99 延遲） |
+| `bench/` | `build/chat-bench` | 已完成 | 多執行緒壓測工具（支援 ≥ 100 併發連線，提供 `online_users` 併發證明與 req/s、min/avg/p50/p95/p99/max 延遲統計，見 [docs/bench.md](docs/bench.md)） |
 
 ---
 
@@ -83,19 +83,23 @@ flowchart TB
 ## 建置與測試
 
 ```bash
-# 編譯動態共用函式庫 (build/libchatnet.so)、server (build/chat-server) 與 client (build/chat-room)
+# 編譯動態共用函式庫 (build/libchatnet.so)、server (build/chat-server)、client (build/chat-room) 與壓測工具 (build/chat-bench)
 # client 需要 ncursesw（Arch：ncurses；Debian/Ubuntu：libncurses-dev）
 make
+make DEBUG=0   # 編譯期關閉 debug 日誌（即使執行期帶 -d 亦不輸出 DEBUG）
 
 # 啟動 server（預設 0.0.0.0:8888、Worker 數 = CPU 核心數）
 ./build/chat-server
-./build/chat-server -p 9000 -w 4   # 自訂埠與 Worker 數
+./build/chat-server -p 9000 -w 4 -d   # 自訂埠、Worker 數並開啟執行期 debug 日誌
 
 # 啟動 client（預設連 127.0.0.1:8888）
 ./build/chat-room            # 查詢伺服器狀態
 ./build/chat-room -r         # 註冊（互動式輸入帳號、密碼、顯示名稱）
 ./build/chat-room -l         # 登入後進入聊天畫面（/help 查看指令，/quit 離開）
-./build/chat-room -h 10.0.0.5 -p 9000 -l
+./build/chat-room -h 10.0.0.5 -p 9000 -l -d
+
+# 執行併發壓力測試（同時建立 20 條連線、每連線發送 10 則訊息，輸出 online_users 證明與延遲統計）
+./build/chat-bench -h 127.0.0.1 -p 8888 -n 20 -m 10
 
 # 編譯並執行單元測試（含黑箱整合測試 test_server_main）
 make test
