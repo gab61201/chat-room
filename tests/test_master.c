@@ -167,6 +167,10 @@ static void test_shm_region_lifecycle(void) {
     assert(ext->total_rooms == 0);
     assert(ext->total_requests == 0);
     assert(ext->account_cap == MASTER_SHM_ACCOUNT_CAP);
+    assert(ext->account_cap == 65536U);
+    assert(shm_is_blocked(ext, 1024U) == 0);
+    assert(shm_is_blocked(ext, 65535U) == 0);
+    assert(shm_is_blocked(ext, 65536U) == SHM_ERR_RANGE);
     shm_detach(ext);
 
     /* Master holds its own mapping while running. */

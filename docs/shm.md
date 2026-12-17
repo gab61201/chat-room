@@ -81,7 +81,9 @@ shm_global_t
 - **attach 端不需傳容量**：以 `fstat` 的檔案大小為準，Master 與 Worker 對 `account_cap`
   不會認知不一致。
 - **柔性陣列以固定容量配置**：帳號池固定大小，超過容量的 `user_id` 明確報錯而非動態
-  擴張——shm 大小在 create 後不可變，動態擴張會迫使所有行程重新 attach。
+  擴張——shm 大小在 create 後不可變，動態擴張會迫使所有行程重新 attach。Master 預設容量
+  `MASTER_SHM_ACCOUNT_CAP = 65536U`（定義於 `server/include/master.h`，約 1 MB，對齊 16 核心
+  預設連線上限並保留歷史註冊 ID 餘量）。
 - **`shm_destroy` 與 detach 分離**：unlink 只移除名稱，已 mmap 的行程仍能繼續使用；
   Master 關機流程（server.md §6）因此在通知子行程結束後才 unlink，順序錯誤不會造成
   正在運作的 Worker 突然失效。

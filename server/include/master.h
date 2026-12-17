@@ -10,7 +10,7 @@
 /* Shared-memory region owned by the Master (docs/server.md §2.1 step 2,
  * §4.1): fixed name and account capacity for the block table. */
 #define MASTER_SHM_NAME        "/chat_shm"
-#define MASTER_SHM_ACCOUNT_CAP 1024U
+#define MASTER_SHM_ACCOUNT_CAP 65536U
 
 /* SQLite file each Worker opens after fork (WAL mode: concurrent
  * connections to one file are fine; docs/worker_integration.md §2.4). */
