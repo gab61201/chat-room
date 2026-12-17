@@ -16,14 +16,14 @@ static int cmp_double(const void *a, const void *b) {
     return 0;
 }
 
-static double percentile(const double *sorted, size_t n, double p) {
+static double percentile_sorted(const double *sorted, size_t n, double p) {
     if (n == 0) {
         return 0.0;
     }
     double rank = ceil(p * (double)n);
-    size_t idx = (rank <= 1.0) ? 0 : (size_t)rank - 1;
+    size_t idx = (rank <= 1.0) ? 0U : (size_t)(rank - 1.0);
     if (idx >= n) {
-        idx = n - 1;
+        idx = n - 1U;
     }
     return sorted[idx];
 }
@@ -54,10 +54,10 @@ int bench_stats_compute(double *samples_ms, size_t n_samples,
     }
 
     out->min_ms = samples_ms[0];
-    out->max_ms = samples_ms[n_samples - 1];
+    out->max_ms = samples_ms[n_samples - 1U];
     out->avg_ms = sum / (double)n_samples;
-    out->p50_ms = percentile(samples_ms, n_samples, 0.50);
-    out->p95_ms = percentile(samples_ms, n_samples, 0.95);
-    out->p99_ms = percentile(samples_ms, n_samples, 0.99);
+    out->p50_ms = percentile_sorted(samples_ms, n_samples, 0.50);
+    out->p95_ms = percentile_sorted(samples_ms, n_samples, 0.95);
+    out->p99_ms = percentile_sorted(samples_ms, n_samples, 0.99);
     return 0;
 }

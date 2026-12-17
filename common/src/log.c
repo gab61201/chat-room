@@ -2,9 +2,7 @@
 
 #include "log.h"
 
-#include <ctype.h>
 #include <stdarg.h>
-#include <string.h>
 #include <time.h>
 
 #define LOG_MSG_MAX 512
@@ -33,57 +31,10 @@ int log_set_level(LogLevel min_level) {
     return 0;
 }
 
-static int eq_nocase(const char *a, const char *b) {
-    while (*a != '\0' && *b != '\0') {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
-            return 0;
-        }
-        a++;
-        b++;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-int log_parse_level(const char *name, LogLevel *out) {
-    if (name == NULL || out == NULL) {
-        return -1;
-    }
-    if (eq_nocase(name, "debug")) {
-        *out = LOG_DEBUG;
-        return 0;
-    }
-    if (eq_nocase(name, "info")) {
-        *out = LOG_INFO;
-        return 0;
-    }
-    if (eq_nocase(name, "warn")) {
-        *out = LOG_WARN;
-        return 0;
-    }
-    if (eq_nocase(name, "error")) {
-        *out = LOG_ERROR;
-        return 0;
-    }
-    return -1;
-}
-
-int log_debug_compiled(void) {
-#if LOG_COMPILE_DEBUG
-    return 1;
-#else
-    return 0;
-#endif
-}
-
 void log_msg(LogLevel level, const char *fmt, ...) {
     if (!log_stream || fmt == NULL || !level_valid(level)) {
         return;
     }
-#if !LOG_COMPILE_DEBUG
-    if (level == LOG_DEBUG) {
-        return;
-    }
-#endif
     if (level < log_min_level) {
         return;
     }

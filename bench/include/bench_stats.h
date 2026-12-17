@@ -1,5 +1,5 @@
-#ifndef BENCH_STATS_H
-#define BENCH_STATS_H
+#ifndef CHAT_BENCH_STATS_H
+#define CHAT_BENCH_STATS_H
 
 #include <stddef.h>
 
@@ -16,11 +16,10 @@ typedef struct {
     double max_ms;
 } BenchSummary;
 
-/* Computes latency percentiles (min/avg/p50/p95/p99/max) and throughput.
- * Sorts samples_ms in place.
- * Returns 0 on success, -1 on invalid arguments. */
+/* Computes throughput and latency distribution (min/avg/p50/p95/p99/max ms)
+ * from samples_ms (sorted in place). Returns 0 on success, -1 on invalid args. */
 int bench_stats_compute(double *samples_ms, size_t n_samples,
                         size_t total_err, double elapsed_sec,
                         BenchSummary *out);
 
-#endif /* BENCH_STATS_H */
+#endif /* CHAT_BENCH_STATS_H */

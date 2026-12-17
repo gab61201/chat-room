@@ -5,7 +5,6 @@
 #include "app.h"
 #include "conn.h"
 #include "link.h"
-#include "log.h"
 #include "prompt.h"
 #include "protocol.h"
 #include "tui.h"
@@ -30,20 +29,17 @@ typedef struct {
     const char *host;
     uint16_t port;
     Mode mode;
-    LogLevel log_level;
 } Options;
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "用法：%s [-h host] [-p port] [-r | -l] [-d] [--log-level level]\n"
+            "用法：%s [-h host] [-p port] [-r | -l]\n"
             "\n"
-            "  （無 -r/-l）        查詢伺服器狀態（線上人數、聊天室數、總請求數）\n"
-            "  -r                 註冊新帳號\n"
-            "  -l                 登入\n"
-            "  -h host            伺服器位址（IPv4/IPv6/主機名，預設 %s）\n"
-            "  -p port            伺服器埠（1–65535，預設 %d）\n"
-            "  -d                 開啟執行期 debug 日誌（等同 --log-level debug）\n"
-            "  --log-level level  執行期日誌等級：debug|info|warn|error（預設 warn）\n",
+            "  （無 -r/-l）  查詢伺服器狀態（線上人數、聊天室數、總請求數）\n"
+            "  -r          註冊新帳號\n"
+            "  -l          登入\n"
+            "  -h host     伺服器位址（IPv4/IPv6/主機名，預設 %s）\n"
+            "  -p port     伺服器埠（1–65535，預設 %d）\n",
             prog, DEFAULT_HOST, DEFAULT_PORT);
 }
 
@@ -67,14 +63,6 @@ static int parse_args(int argc, char **argv, Options *o) {
     o->host = DEFAULT_HOST;
     o->port = DEFAULT_PORT;
     o->mode = MODE_INFO;
-    o->log_level = LOG_WARN;
-    const char *env_level = getenv("CHAT_LOG_LEVEL");
-    if (env_level != NULL && *env_level != '\0') {
-        LogLevel parsed;
-        if (log_parse_level(env_level, &parsed) == 0) {
-            o->log_level = parsed;
-        }
-    }
     int mode_set = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -94,13 +82,6 @@ static int parse_args(int argc, char **argv, Options *o) {
             }
             o->mode = (a[1] == 'r') ? MODE_REGISTER : MODE_LOGIN;
             mode_set = 1;
-        } else if (strcmp(a, "-d") == 0) {
-            o->log_level = LOG_DEBUG;
-        } else if (strcmp(a, "--log-level") == 0) {
-            if (i + 1 >= argc ||
-                log_parse_level(argv[++i], &o->log_level) != 0) {
-                return -1;
-            }
         } else {
             return -1;
         }
@@ -264,10 +245,6 @@ int chat_room_main(int argc, char **argv) {
         usage(argc > 0 ? argv[0] : "chat-room");
         return EXIT_USAGE;
     }
-
-    log_init(stderr, o.log_level);
-    LOG_DEBUG_MSG("chat-room: connecting to %s:%u (mode=%d, compile-time-debug=%d)",
-                  o.host, (unsigned)o.port, (int)o.mode, log_debug_compiled());
 
     /* Input and local checks happen before any connection attempt. */
     Credentials cr;

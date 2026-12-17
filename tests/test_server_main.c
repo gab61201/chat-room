@@ -514,81 +514,11 @@ static void test_e2e_shutdown_drains_queue(void) {
     rm_db();
 }
 
-/* 7. Runtime debug log flag (-d / --log-level) and invalid level exit 2. */
-static void test_runtime_debug_flag(void) {
-    /* Invalid --log-level exits 2 */
-    char *bad_argv[] = {SERVER_BIN, "--log-level", "bogus", NULL};
-    pid_t pid = spawn_server(bad_argv);
-    int status = 0;
-    assert(waitpid(pid, &status, 0) == pid);
-    g_child = -1;
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 2);
-
-    /* Valid -d flag: capture stderr and verify [DEBUG] line when compiled in */
-    clear_shm();
-    rm_db();
-    int errpipe[2];
-    assert(pipe(errpipe) == 0);
-    pid = fork();
-    assert(pid >= 0);
-    if (pid == 0) {
-        prctl(PR_SET_PDEATHSIG, SIGKILL);
-        dup2(errpipe[1], STDERR_FILENO);
-        close(errpipe[0]);
-        close(errpipe[1]);
-        char port_str[16];
-        snprintf(port_str, sizeof(port_str), "%d", TEST_PORT);
-        char *argv[] = {SERVER_BIN, "-p", port_str, "-w", "1", "-d", NULL};
-        execv(SERVER_BIN, argv);
-        _exit(127);
-    }
-    g_child = pid;
-    close(errpipe[1]);
-
-    int c = wait_listening(TEST_PORT);
-    assert(c >= 0);
-    /* Complete one round-trip so master has entered master_run() and armed signalfd. */
-    send_pkt(c, OP_SERVER_INFO_REQ, 1, NULL, 0);
-    PacketHeader rh;
-    uint8_t rbuf[64];
-    recv_response(c, &rh, rbuf, sizeof(rbuf));
-    assert(rh.opcode == OP_SERVER_INFO_RESP);
-    close(c);
-
-    assert(kill(pid, SIGTERM) == 0);
-    char errbuf[4096];
-    size_t got = 0;
-    for (;;) {
-        ssize_t n = read(errpipe[0], errbuf + got, sizeof(errbuf) - 1 - got);
-        if (n <= 0) {
-            break;
-        }
-        got += (size_t)n;
-        if (got >= sizeof(errbuf) - 1) {
-            break;
-        }
-    }
-    errbuf[got] = '\0';
-    close(errpipe[0]);
-
-    assert(waitpid(pid, &status, 0) == pid);
-    g_child = -1;
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-#if LOG_COMPILE_DEBUG
-    assert(strstr(errbuf, "[DEBUG]") != NULL);
-#else
-    assert(strstr(errbuf, "[DEBUG]") == NULL);
-#endif
-    shm_gone();
-    rm_db();
-}
-
 int main(void) {
     atexit(cleanup_child);
     clear_shm(); /* stale state from a crashed run */
     test_bad_args_exit_2();
     test_missing_port_value_exit_2();
-    test_runtime_debug_flag();
     test_e2e_register_login_shutdown();
     test_e2e_messages_persisted();
     test_e2e_cross_worker_broadcast();
