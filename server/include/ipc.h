@@ -15,6 +15,10 @@
 
 #include <stdint.h>
 
+/* Largest broadcast datagram on the Worker<->Master SEQPACKET channels: one
+ * OP_MSG_PUSH payload (docs/broadcast.md). */
+#define IPC_BCAST_MAX 4352U
+
 typedef enum {
     /* Worker -> Master: `count` client connections closed by this Worker. */
     WORKER_MSG_CONNECTIONS_CLOSED = 1

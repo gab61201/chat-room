@@ -6,6 +6,7 @@
 #include "worker.h"
 #include "ipc.h"
 #include "db.h"
+#include "writer.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -50,6 +51,45 @@ static int master_any_alive(const Master *m) {
     return 0;
 }
 
+/* Fork the Writer process and create the Worker-shared message queue
+ * (docs/writer.md §8.1). Must run before the Workers are forked so they
+ * inherit the send end. On success out->writer_pid / out->writer_fd are set
+ * and the parent has closed its copy of the receive end. */
+static int start_writer(Master *out) {
+    int wq[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, wq) < 0) {
+        return -errno;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        close(wq[0]);
+        close(wq[1]);
+        return -err;
+    }
+    if (pid == 0) {
+        /* Child: keep only the receive end; drop everything the Master owns. */
+        close(wq[0]);
+        close(out->listen_fd);
+        close(out->signal_fd);
+        close(out->epfd);
+
+        Db *wdb = NULL; /* a sqlite connection must be opened after fork */
+        if (db_open(MASTER_DB_PATH, &wdb) != DB_OK) _exit(2);
+        Writer w;
+        if (writer_init(&w, wq[1], wdb, 0, 0) != WRITER_OK) _exit(2);
+        int rc = writer_run(&w); /* returns once every sender has closed */
+        db_close(wdb);
+        _exit(rc == WRITER_OK ? 0 : 3);
+    }
+
+    close(wq[1]);
+    out->writer_pid = pid;
+    out->writer_fd = wq[0];
+    return 0;
+}
+
 int master_start(const char *host, uint16_t port, int n_workers,
                  int per_worker_cap, Master *out) {
     out->listen_fd = -1;
@@ -67,6 +107,9 @@ int master_start(const char *host, uint16_t port, int n_workers,
     out->listen_paused = 0;
     out->uds_rx = NULL;
     out->uds_rxlen = NULL;
+    out->writer_pid = -1;
+    out->writer_fd = -1;
+    out->worker_bcast = NULL;
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) return -errno;
@@ -108,6 +151,26 @@ int master_start(const char *host, uint16_t port, int n_workers,
         close(listen_fd);
         out->listen_fd = -1;
         return shm_rc;
+    }
+
+    /* Seed total_rooms from the DB (docs/server.md §2.1 startup seeding).
+     * The connection lives only for this block: the Master holds no DB at
+     * runtime, and a sqlite connection must not cross fork(). */
+    {
+        Db *sdb = NULL;
+        uint32_t rooms = 0;
+        if (db_open(MASTER_DB_PATH, &sdb) != DB_OK) {
+            master_stop(out);
+            return -EIO;
+        }
+        if (db_init_schema(sdb) != DB_OK ||
+            db_count_rooms(sdb, &rooms) != DB_OK) {
+            db_close(sdb);
+            master_stop(out);
+            return -EIO;
+        }
+        db_close(sdb);
+        out->shm->total_rooms = rooms; /* no other process exists yet */
     }
 
     /* Block SIGINT/SIGTERM so they surface on signal_fd instead of killing
@@ -157,6 +220,13 @@ int master_start(const char *host, uint16_t port, int n_workers,
      * the child keeps the other end and runs the worker loop. The master
      * ends join the epoll set here: master_run reads close notifications
      * (event ②) and worker-death EOF (event ③) from them. */
+    /* Writer first: the Workers forked below inherit the queue's send end. */
+    int wrc = start_writer(out);
+    if (wrc < 0) {
+        master_stop(out);
+        return wrc;
+    }
+
     int n = n_workers;
     if (n <= 0) {
         long auto_n = sysconf(_SC_NPROCESSORS_ONLN);
@@ -166,21 +236,25 @@ int master_start(const char *host, uint16_t port, int n_workers,
     if (n > 0) {
         out->worker_pids = calloc((size_t)n, sizeof(pid_t));
         out->worker_udss = calloc((size_t)n, sizeof(int));
+        out->worker_bcast = calloc((size_t)n, sizeof(int));
         out->assigned = calloc((size_t)n, sizeof(uint32_t));
         out->worker_alive = calloc((size_t)n, sizeof(unsigned char));
         out->uds_rx = calloc((size_t)n, MASTER_UDS_RX_CAP);
         out->uds_rxlen = calloc((size_t)n, sizeof(size_t));
         if (out->worker_pids == NULL || out->worker_udss == NULL ||
+            out->worker_bcast == NULL ||
             out->assigned == NULL || out->worker_alive == NULL ||
             out->uds_rx == NULL || out->uds_rxlen == NULL) {
             free(out->worker_pids);
             free(out->worker_udss);
+            free(out->worker_bcast);
             free(out->assigned);
             free(out->worker_alive);
             free(out->uds_rx);
             free(out->uds_rxlen);
             out->worker_pids = NULL;
             out->worker_udss = NULL;
+            out->worker_bcast = NULL;
             out->assigned = NULL;
             out->worker_alive = NULL;
             out->uds_rx = NULL;
@@ -196,7 +270,16 @@ int master_start(const char *host, uint16_t port, int n_workers,
                 master_stop(out); /* reap forked workers, release all */
                 return -err;
             }
+            int bv[2]; /* broadcast channel, docs/broadcast.md */
+            if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, bv) < 0) {
+                int err = errno;
+                close(sv[0]);
+                close(sv[1]);
+                master_stop(out);
+                return -err;
+            }
             out->worker_udss[i] = sv[0];
+            out->worker_bcast[i] = bv[0];
             out->worker_alive[i] = 1;
 
             pid_t pid = fork();
@@ -205,6 +288,8 @@ int master_start(const char *host, uint16_t port, int n_workers,
                 out->worker_alive[i] = 0;
                 close(sv[0]);
                 close(sv[1]);
+                close(bv[0]);
+                close(bv[1]);
                 master_stop(out);
                 return -err;
             }
@@ -214,7 +299,9 @@ int master_start(const char *host, uint16_t port, int n_workers,
                  * pairs') and everything else the Master owns. */
                 for (int j = 0; j <= i; j++) {
                     close(out->worker_udss[j]);
+                    close(out->worker_bcast[j]);
                 }
+                close(bv[0]);
                 close(out->listen_fd);
                 close(out->signal_fd);
                 close(out->epfd);
@@ -231,6 +318,8 @@ int master_start(const char *host, uint16_t port, int n_workers,
                 Worker w;
                 DispatchCtx ctx;
                 ctx.client_fd = -1;
+                ctx.writer_fd = out->writer_fd; /* inherited send end */
+                ctx.bcast_fd = bv[1]; /* worker_start owns it */
                 ctx.db = wdb;
                 ctx.shm = wshm;
                 ctx.sessions = &w.sessions; /* worker_start validates */
@@ -245,6 +334,7 @@ int master_start(const char *host, uint16_t port, int n_workers,
              * EOF on sv[0] (event ③ would never fire) — and it leaks
              * one fd per worker. */
             close(sv[1]);
+            close(bv[1]);
 
             /* Watch this Worker's UDS for close notifications and EOF. */
             struct epoll_event wev;
@@ -256,10 +346,38 @@ int master_start(const char *host, uint16_t port, int n_workers,
                 master_stop(out);
                 return -err;
             }
+            wev.data.fd = bv[0];
+            if (epoll_ctl(out->epfd, EPOLL_CTL_ADD, bv[0], &wev) < 0) {
+                int err = errno;
+                master_stop(out);
+                return -err;
+            }
         }
     }
 
+    /* Every Worker holds its own copy of the send end; the Master never
+     * sends, and keeping its copy would stop the Writer from ever seeing
+     * EOF at shutdown. */
+    if (out->writer_fd >= 0) {
+        close(out->writer_fd);
+        out->writer_fd = -1;
+    }
+
     return 0;
+}
+
+int master_relay_broadcast(const Master *m, int from_idx,
+                           const uint8_t *buf, size_t len) {
+    int delivered = 0;
+    for (int i = 0; i < m->n_workers; i++) {
+        if (i == from_idx || !m->worker_alive[i]) continue;
+        /* MSG_DONTWAIT: a clogged Worker loses this broadcast; the Master
+         * must never block on one slow Worker. */
+        if (send(m->worker_bcast[i], buf, len, MSG_DONTWAIT) == (ssize_t)len) {
+            delivered++;
+        }
+    }
+    return delivered;
 }
 
 int master_pick_worker(const Master *m) {
@@ -370,6 +488,11 @@ dead:
     *rxlen = 0;
     epoll_ctl(m->epfd, EPOLL_CTL_DEL, uds_fd, NULL);
     close(uds_fd);
+    if (m->worker_bcast[idx] >= 0) {
+        epoll_ctl(m->epfd, EPOLL_CTL_DEL, m->worker_bcast[idx], NULL);
+        close(m->worker_bcast[idx]);
+        m->worker_bcast[idx] = -1;
+    }
     /* The pid stays in worker_pids: master_stop reaps it there. The fd
      * slot keeps its stale value but worker_alive gates every use. */
     master_resume_listen(m);
@@ -381,6 +504,32 @@ static int master_worker_index(const Master *m, int fd) {
         if (m->worker_udss[i] == fd && m->worker_alive[i]) return i;
     }
     return -1;
+}
+
+/* Maps a ready broadcast fd to its worker index, or -1. */
+static int master_bcast_index(const Master *m, int fd) {
+    for (int i = 0; i < m->n_workers; i++) {
+        if (m->worker_bcast[i] == fd && m->worker_alive[i]) return i;
+    }
+    return -1;
+}
+
+/* A Worker wrote a broadcast datagram: relay it to the others. Drains up to a
+ * bounded batch per wakeup so one chatty Worker cannot starve the rest. */
+static void master_handle_bcast(Master *m, int idx) {
+    static uint8_t buf[IPC_BCAST_MAX];
+    for (int k = 0; k < 16; k++) {
+        ssize_t r = recv(m->worker_bcast[idx], buf, sizeof(buf), MSG_DONTWAIT);
+        if (r <= 0) {
+            /* EAGAIN: drained. EOF/error: the Worker is gone; its control
+             * UDS reports the death (event 3), nothing to do here. */
+            if (r == 0) {
+                epoll_ctl(m->epfd, EPOLL_CTL_DEL, m->worker_bcast[idx], NULL);
+            }
+            return;
+        }
+        master_relay_broadcast(m, idx, buf, (size_t)r);
+    }
 }
 
 int master_run(Master *m) {
@@ -411,6 +560,11 @@ int master_run(Master *m) {
             int widx = master_worker_index(m, fd);
             if (widx >= 0) {
                 master_handle_worker_uds(m, widx);
+                continue;
+            }
+            int bidx = master_bcast_index(m, fd);
+            if (bidx >= 0) {
+                master_handle_bcast(m, bidx);
                 continue;
             }
 
@@ -464,6 +618,10 @@ void master_stop(Master *m) {
     if (m->worker_udss != NULL) {
         for (int i = 0; i < m->n_workers; i++) {
             if (m->worker_alive[i]) close(m->worker_udss[i]);
+            if (m->worker_bcast != NULL && m->worker_bcast[i] >= 0) {
+                close(m->worker_bcast[i]);
+                m->worker_bcast[i] = -1;
+            }
         }
         for (int i = 0; i < m->n_workers; i++) {
             int rc;
@@ -473,12 +631,14 @@ void master_stop(Master *m) {
         }
         free(m->worker_pids);
         free(m->worker_udss);
+        free(m->worker_bcast);
         free(m->assigned);
         free(m->worker_alive);
         free(m->uds_rx);
         free(m->uds_rxlen);
         m->worker_pids = NULL;
         m->worker_udss = NULL;
+        m->worker_bcast = NULL;
         m->assigned = NULL;
         m->worker_alive = NULL;
         m->uds_rx = NULL;
@@ -486,6 +646,20 @@ void master_stop(Master *m) {
         m->n_workers = 0;
         m->rr_next = 0;
         m->listen_paused = 0;
+    }
+    /* Writer last (docs/writer.md §8.2): once the Workers are reaped every
+     * send end is closed, so the Writer sees EOF, drains its batch and
+     * exits. Blocking waitpid on purpose: a stuck Writer must surface. */
+    if (m->writer_fd >= 0) {
+        close(m->writer_fd);
+        m->writer_fd = -1;
+    }
+    if (m->writer_pid > 0) {
+        int rc;
+        do {
+            rc = waitpid(m->writer_pid, NULL, 0);
+        } while (rc < 0 && errno == EINTR);
+        m->writer_pid = -1;
     }
     if (m->shm != NULL) {
         shm_detach(m->shm);

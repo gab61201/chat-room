@@ -5,9 +5,9 @@
 
 ## 1. 定位與範圍
 
-封裝 SQLite 存取，本單位只做 **accounts 表**（註冊與帳密驗證），供後續
-register/login 業務單位使用。聊天室、歷史訊息、User→Room 關係表是後續
-單位，不在本單位範圍。
+封裝 SQLite 存取。最初單位做 **accounts 表**（註冊與帳密驗證）；
+feat/server 的單位 3 追加 **rooms 表**（建房、列房、查房、驗房間密碼，見 §8）。
+歷史訊息、messages 表是後續單位（Writer）。
 
 職責界線（server.md §1）：
 
@@ -115,7 +115,8 @@ int db_lookup_user_id(Db *db, const char *account, uint32_t *out_user_id);
 
 ## 5. 不在本單位的範圍（明確排除）
 
-- rooms / messages / room_members 表與歷史查詢（後續 Writer、業務單位）。
+- messages 表與歷史查詢（後續 Writer、業務單位）。房間成員（room_members）
+  不入 DB：成員是連線期的暫態，存在 Worker session 與（之後）Master 的路由表。
 - Writer 的批次落盤（write-behind，server.md §5）。
 - 連線池、交易包裝：一個 Db = 一個 sqlite3 connection，呼叫端自行
   序向使用，模組內部不開執行緒。
@@ -149,3 +150,195 @@ int db_lookup_user_id(Db *db, const char *account, uint32_t *out_user_id);
    shm（-200）、session（-300）不重疊。
 5. 後補 `db_lookup_user_id()`（dispatch 單位連動，見 §4 註解與
    docs/dispatch.md §3.4）。
+## 8. rooms 表與房間 API（feat/server 單位 3）
+
+### 8.1 Schema
+
+```sql
+CREATE TABLE IF NOT EXISTS rooms (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT, -- 即 room_id
+    name          TEXT    NOT NULL UNIQUE,           -- 房名 ≤ 64 B，全伺服器唯一
+    is_private    INTEGER NOT NULL,                  -- 0 公開 / 1 私人（需密碼）
+    password_hash TEXT,                              -- 私人：crypt $6$；公開：NULL
+    created_ms    INTEGER NOT NULL                   -- Unix epoch ms
+);
+```
+
+由 `db_init_schema()` 一併建立（`IF NOT EXISTS`，冪等）。`member_count`
+**不存 DB**：它是連線期暫態，由後續房間成員單位補上。
+
+### 8.2 介面
+
+```c
+#define DB_ROOM_NAME_MAX      64U
+#define DB_ROOM_PASSWORD_MAX  128U
+
+DB_ERR_BAD_PASSWORD = -404  /* 房間密碼不符（私人房間） */
+
+typedef struct {
+    uint32_t id;
+    char     name[DB_ROOM_NAME_MAX + 1]; /* NUL 結尾 */
+    uint8_t  is_private;
+} DbRoom;
+
+/* 建房。name 非空且 ≤ 64 B。is_private = 1 時 password 必須非空且 ≤ 128 B，
+ * 以 §2.2 同一套 crypt $6$ 雜湊入庫；is_private = 0 時 password 被忽略
+ * （可為 NULL 或 ""），password_hash 存 NULL。成功回 DB_OK，*out_id 帶回
+ * room_id。房名重複回 DB_ERR_EXISTS；參數不合回 DB_ERR_ARG；sqlite 錯誤回
+ * DB_ERR_IO。 */
+int db_create_room(Db *db, const char *name, int is_private,
+                   const char *password, uint32_t *out_id);
+
+/* 以 id 取房間。不存在回 DB_ERR_NOT_FOUND。 */
+int db_get_room(Db *db, uint32_t room_id, DbRoom *out);
+
+/* 列房間，依 id 遞增。keyword 為子字串比對房名（區分大小寫、不解釋萬用字元；
+ * NULL 或 "" = 全部；> 64 B 回 DB_ERR_ARG）。結果最多 cap 筆寫入 out，
+ * 實際筆數經 *out_count 帶回。**含私人房間**（以 is_private 標示，client 顯示
+ * 「[私人]」）。回應封包大小上限（packet.md §4.1）由呼叫端控制 cap。 */
+int db_list_rooms(Db *db, const char *keyword, DbRoom *out, size_t cap,
+                  size_t *out_count);
+
+/* 房間總數（供啟動時播種 shm total_rooms，docs/server.md §2.1）。成功回
+ * DB_OK，*out_count 帶回筆數；NULL 參數回 DB_ERR_ARG；sqlite 錯誤回 DB_ERR_IO。 */
+int db_count_rooms(Db *db, uint32_t *out_count);
+
+/* 驗證加入密碼。公開房間一律回 DB_OK（忽略 password）。私人房間：password
+ * 為 NULL / "" 或不符回 DB_ERR_BAD_PASSWORD；符合回 DB_OK。房間不存在回
+ * DB_ERR_NOT_FOUND；password > 128 B 回 DB_ERR_ARG。「未提供密碼」與「密碼錯」
+ * 的區分（ROOM_PASSWORD_REQUIRED vs WRONG）由呼叫端以 db_get_room 的
+ * is_private + 是否為空字串決定。 */
+int db_verify_room_password(Db *db, uint32_t room_id, const char *password);
+```
+
+### 8.3 取捨
+
+- **列表含私人房間**：與 `feat/client` 已實做的「[私人]」顯示一致；packet.md
+  §4.4「列出全部公開聊天室」的「公開」解讀為「可被搜尋到」。加入仍需密碼。
+- **`instr()` 而非 `LIKE`**：避免使用者關鍵字中的 `%` / `_` 被當萬用字元。
+- **雜湊重用**：抽出 `hash_new_password()` 供註冊與建房共用，行為不變。
+- **不在本單位**：`total_rooms` 的 shm 同步與 dispatch handler（單位 4）。
+
+### 8.4 測試大綱（tests/test_db.c）
+
+1. 建公開房：id 遞增；同名再建回 DB_ERR_EXISTS。
+2. 建私人房：密碼不明文入庫（掃主檔與 `-wal`）；私人房缺密碼 / 空密碼回
+   DB_ERR_ARG；公開房帶密碼被忽略。
+3. 參數：NULL / 空房名 / 65 B 房名 / 129 B 密碼回 DB_ERR_ARG。
+4. `db_get_room`：欄位正確；不存在回 DB_ERR_NOT_FOUND。
+5. `db_list_rooms`：空表回 0 筆；全部依 id 排序；keyword 子字串比對；
+   `%` 不當萬用字元；cap 截斷；私人房間在列。
+6. `db_verify_room_password`：公開房任何密碼 OK；私人房正確 OK、錯誤 /
+   空 / NULL 回 BAD_PASSWORD；不存在回 NOT_FOUND。
+7. `db_count_rooms`：空表 0；建房後遞增（重名失敗不增）；NULL 參數回 DB_ERR_ARG。
+
+### 8.5 實做狀態
+
+`server/src/db.c` 已落地，`tests/test_db.c` 新增 `test_rooms`（5 組，覆蓋 §8.4
+大綱）全部通過；`test_dispatch`、`test_session`、`test_server_main` 無回歸。
+與設計落差：
+
+1. `hash_new_password()` 輸出緩衝為 128 B（SHA-512 crypt 整串約 106 字元），
+   註冊與建房共用；註冊行為不變。
+2. rooms 表與 accounts 表同在 `db_init_schema()` 一次建立。
+3. `db_verify_room_password` 對公開房間仍先查房（不存在回 NOT_FOUND），
+   不是無條件 OK。
+4. 尚未接進 dispatch / 啟動流程（單位 4：`total_rooms` 同步與 `OP_ROOM_*`）。
+
+### 8.6 房間計數與啟動播種（feat/server 4c）
+
+新增 `db_count_rooms()`（`SELECT COUNT(*) FROM rooms`），`tests/test_db.c` 新增
+`t_room_count`。`master_start()` 於 fork 前以它播種 shm `total_rooms`（見
+server.md §2.1），`tests/test_master.c` 新增 `test_total_rooms_seeded_from_db`
+（預建 2 房 → `master_start` 後 Master 與獨立 attach 的映射皆為 2）。
+
+## 9. messages 表與批次寫入／歷史讀取（feat/server 單位 6a）
+
+供 Writer 批次落盤（server.md §5）與歷史查詢（`OP_HISTORY_REQ`，單位 8）使用。
+本節只做 DB 層，不含 Writer 行程與 IPC。
+
+### 9.1 Schema
+
+```sql
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id      INTEGER NOT NULL,
+    sender_id    INTEGER NOT NULL,   -- accounts.id
+    server_ts_ms INTEGER NOT NULL,   -- Unix epoch ms（OP_MSG_ACK 回的那個值）
+    content      TEXT    NOT NULL    -- UTF-8，1..4096 B
+);
+CREATE INDEX IF NOT EXISTS idx_messages_room_ts
+    ON messages(room_id, server_ts_ms, id);
+```
+
+由 `db_init_schema()` 一併建立（冪等）。**不存 `sender_name`**：顯示名稱在讀歷史時
+以 `LEFT JOIN accounts` 取得（帳號不可改名也不可刪除，無一致性問題）；索引涵蓋
+「某房最新 N 則」的查詢。不設外鍵：Writer 是 write-behind，不應因參照檢查拖慢批次。
+
+### 9.2 介面
+
+```c
+#define DB_MSG_CONTENT_MAX  4096U
+#define DB_HISTORY_MAX      200U   /* 單次歷史查詢筆數上限（packet.md §4.6） */
+
+typedef struct {
+    uint32_t    room_id;       /* 非 0 */
+    uint32_t    sender_id;     /* 非 0 */
+    uint64_t    server_ts_ms;
+    const char *content;       /* 不要求 NUL 結尾；長度由 content_len 決定 */
+    uint32_t    content_len;   /* 1..DB_MSG_CONTENT_MAX */
+} DbMessage;
+
+typedef struct {
+    char     sender_name[DB_USERNAME_MAX + 1];
+    uint64_t server_ts_ms;
+    uint32_t content_len;
+    char     content[DB_MSG_CONTENT_MAX + 1];   /* NUL 結尾（便利用，長度以 content_len 為準） */
+} DbHistoryMsg;                                  /* 約 4.2 KB：呼叫端以 static / heap 配置陣列 */
+
+/* 在**單一交易**內寫入 n 則訊息（BEGIN; INSERT × n; COMMIT）。n == 0 為 no-op 回
+ * DB_OK。先檢查全部參數：任何一則不合（NULL content、長度 0 或超限、room_id /
+ * sender_id 為 0）即回 DB_ERR_ARG 且**一則都不寫**。寫入途中 sqlite 失敗則
+ * ROLLBACK 並回 DB_ERR_IO（整批不留痕，呼叫端可整批重試或丟棄）。 */
+int db_insert_messages(Db *db, const DbMessage *msgs, size_t n);
+
+/* 取房間最新 limit 則（1..DB_HISTORY_MAX，否則 DB_ERR_ARG），**依時間順序
+ * 舊 → 新** 寫入 out（容量 ≥ limit），實際筆數經 *out_count 帶回（房間沒有訊息
+ * 為 0）。同時間戳以 id（寫入順序）判先後。不檢查房間是否存在。 */
+int db_load_history(Db *db, uint32_t room_id, uint32_t limit,
+                    DbHistoryMsg *out, size_t *out_count);
+```
+
+### 9.3 取捨
+
+- **整批先驗證再寫**：Writer 湊批後若混入一則壞資料，不會讓同批好訊息一起被
+  拖下水；上游（dispatch）本就保證內容合法，這裡是縱深防禦。
+- **以 `content_len` 而非 `strlen`**：Writer 的佇列是二進位緩衝，不必先複製成
+  C 字串。
+- **`DbHistoryMsg` 內嵌 4 KB 內容**：歷史 handler 最多 200 筆約 840 KB，由
+  handler 以 static 緩衝承接；整包仍受 64 KB 回應上限截斷（單位 8 處理）。
+- **不在本單位**：Writer 行程、UDS 佇列、背壓、`OP_HISTORY_REQ` handler。
+
+### 9.4 測試大綱（tests/test_db.c）
+
+1. 批次寫入 3 則後讀回：欄位與順序正確、sender_name 由 accounts 帶出。
+2. `n == 0` 為 no-op；重複 `db_init_schema` 不影響既有訊息。
+3. 原子性：批內有一則 `content_len == 0` → `DB_ERR_ARG`，且批內其他訊息未寫入。
+4. 參數：NULL db、`msgs == NULL && n > 0`、NULL content、超長（4097 B）、room_id 0、
+   sender_id 0 皆回 `DB_ERR_ARG`；恰好 4096 B 可往返。
+5. 歷史：寫 5 則取 limit 3 → 最新 3 則且舊→新；不同房間互不干擾；空房 0 筆；
+   limit 0 或 201 回 `DB_ERR_ARG`；同時間戳以寫入順序排序。
+6. 多位元組 UTF-8（中文）內容往返無損。
+
+### 9.5 實做狀態（6a）
+
+`db_insert_messages()` / `db_load_history()` 已落地，`tests/test_db.c` 新增
+`test_messages`（4 組，覆蓋 §9.4 大綱）全部通過；完整 `make test` 無回歸。
+與設計落差：
+
+1. 讀歷史以內層 `ORDER BY ... DESC LIMIT` 取最新 N 則、外層反轉為舊→新，
+   一次查詢完成，不需要在 C 端翻轉。
+2. 批次寫入以單一 prepared statement + `sqlite3_reset` 重複綁值，整批包在
+   `BEGIN; ... COMMIT;` 內；任何一步失敗 `ROLLBACK`。
+3. 尚未做效能量測（332 → 33,340 msgs/s 的數據出自 server.md §5.4 的先前實測），
+   待 Writer 接線後以 `chat-bench` 驗證。

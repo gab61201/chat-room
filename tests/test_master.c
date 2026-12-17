@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "master.h"
+#include "db.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -176,6 +177,113 @@ static void test_shm_region_lifecycle(void) {
     /* Shutdown must unlink the name so a fresh server can start. */
     shm_global_t *after = NULL;
     assert(shm_attach(MASTER_SHM_NAME, &after) != SHM_OK);
+}
+
+/* --- startup seeding: total_rooms comes from the DB (docs/server.md 2.1) --- */
+
+static void rm_chat_db(void) {
+    unlink(MASTER_DB_PATH);
+    unlink(MASTER_DB_PATH "-wal");
+    unlink(MASTER_DB_PATH "-shm");
+}
+
+static void test_total_rooms_seeded_from_db(void) {
+    shm_destroy(MASTER_SHM_NAME);
+    rm_chat_db();
+
+    /* a previous server run left two rooms behind */
+    Db *db = NULL;
+    uint32_t id = 0;
+    assert(db_open(MASTER_DB_PATH, &db) == DB_OK);
+    assert(db_init_schema(db) == DB_OK);
+    assert(db_create_room(db, "lobby", 0, NULL, &id) == DB_OK);
+    assert(db_create_room(db, "vip", 1, "pw", &id) == DB_OK);
+    db_close(db);
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, 1, 100, &m) == 0);
+    assert(m.shm->total_rooms == 2);
+
+    /* a Worker-side mapping sees the seeded value too */
+    shm_global_t *ext = NULL;
+    assert(shm_attach(MASTER_SHM_NAME, &ext) == SHM_OK);
+    assert(ext->total_rooms == 2);
+    shm_detach(ext);
+
+    master_stop(&m);
+    rm_chat_db();
+}
+
+/* --- broadcast relay (docs/broadcast.md) --- */
+
+static void test_relay_broadcast(void) {
+    /* A hand-built Master: only n_workers / worker_alive / worker_bcast are
+     * read by the relay. rx[i] stands in for Worker i's end of its channel. */
+    int mfd[3], rx[3];
+    for (int i = 0; i < 3; i++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
+        mfd[i] = sv[0];
+        rx[i] = sv[1];
+    }
+    unsigned char alive[3] = {1, 0, 1}; /* worker 1 is dead */
+    Master m;
+    memset(&m, 0, sizeof(m));
+    m.n_workers = 3;
+    m.worker_alive = alive;
+    m.worker_bcast = mfd;
+
+    const uint8_t dg[] = "datagram-0123456789";
+    /* from worker 0: only worker 2 gets it (1 is dead, 0 is the source) */
+    assert(master_relay_broadcast(&m, 0, dg, sizeof(dg)) == 1);
+    uint8_t got[64];
+    assert(recv(rx[2], got, sizeof(got), MSG_DONTWAIT) == (ssize_t)sizeof(dg));
+    assert(memcmp(got, dg, sizeof(dg)) == 0);
+    assert(recv(rx[0], got, sizeof(got), MSG_DONTWAIT) < 0);
+    assert(recv(rx[1], got, sizeof(got), MSG_DONTWAIT) < 0);
+
+    /* from worker 2: only worker 0 */
+    assert(master_relay_broadcast(&m, 2, dg, sizeof(dg)) == 1);
+    assert(recv(rx[0], got, sizeof(got), MSG_DONTWAIT) == (ssize_t)sizeof(dg));
+    assert(recv(rx[2], got, sizeof(got), MSG_DONTWAIT) < 0);
+
+    /* a clogged Worker drops the datagram; the Master does not block */
+    static uint8_t junk[4096];
+    ssize_t rc = 0;
+    for (int i = 0; i < 100000 && rc >= 0; i++) {
+        rc = send(mfd[2], junk, sizeof(junk), MSG_DONTWAIT);
+    }
+    assert(rc < 0);
+    assert(master_relay_broadcast(&m, 0, dg, sizeof(dg)) == 0);
+
+    for (int i = 0; i < 3; i++) {
+        close(mfd[i]);
+        close(rx[i]);
+    }
+}
+
+/* --- Writer process: forked at start, reaped at stop (docs/writer.md 8) --- */
+
+static void test_writer_forked_and_reaped(void) {
+    shm_destroy(MASTER_SHM_NAME);
+    rm_chat_db();
+
+    Master m;
+    assert(master_start("127.0.0.1", TEST_PORT, 2, 100, &m) == 0);
+    assert(m.writer_pid > 0);
+    assert(m.writer_fd == -1); /* Master gave up its send end after forking */
+
+    pid_t wpid = m.writer_pid;
+    assert(kill(wpid, 0) == 0); /* alive, blocked waiting for messages */
+    int status = 0;
+    assert(waitpid(wpid, &status, WNOHANG) == 0);
+
+    master_stop(&m);
+
+    /* reaped: the pid no longer exists as our child, exit was clean */
+    assert(m.writer_pid == -1);
+    assert(kill(wpid, 0) != 0 && errno == ESRCH);
+    rm_chat_db();
 }
 
 /* --- slice 5: master_start forks n_workers children; master_stop reaps them --- */
@@ -398,11 +506,15 @@ int main(void) {
     /* Clear stale shm left by a previously crashed run (master_start
      * refuses to start while the name exists, by design). */
     shm_destroy(MASTER_SHM_NAME);
+    rm_chat_db(); /* rooms from an earlier run would skew total_rooms */
 
     test_start_allows_connect();
     test_connection_is_accepted_and_closed();
     test_sigint_shuts_down_and_releases_fds();
     test_shm_region_lifecycle();
+    test_total_rooms_seeded_from_db();
+    test_writer_forked_and_reaped();
+    test_relay_broadcast();
     test_fork_workers_and_reap_on_stop();
     test_zero_workers_means_sysconf_count();
     test_stop_reaps_dead_worker();
