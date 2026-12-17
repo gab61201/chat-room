@@ -4,7 +4,7 @@
 - **Master-Worker 多行程伺服器**（`epoll` + POSIX Shared Memory + Unix Domain Socket IPC + Writer 批次落盤 + SQLite WAL）
 - **多執行緒 TUI 客戶端**（註冊、登入防暴力破解、公開/私人聊天室、私訊、歷史訊息重載）
 - **多執行緒壓力測試工具**（模擬 ≥ 100 併發連線，統計 Throughput 與 Latency）
-- **共用函式庫 `libchatnet.a`**（封裝 Socket 收發、自訂協定編解碼、CRC32、Log）
+- **動態共用函式庫 `libchatnet.so`**（封裝 Socket 收發、自訂協定編解碼、CRC32、Log，由 client 與 server 動態連結）
 
 > 本專案禁用 HTTP / WebSocket，所有通訊皆透過自訂 14-byte 二進位協定於 TCP 上傳輸。
 
@@ -48,7 +48,7 @@ flowchart TB
 
 | 目錄 / 檔案 | 產出 | 狀態 | 職責 |
 |---|---|---|---|
-| `common/` | `build/libchatnet.a` | 已完成 | 共用函式庫：自訂協定編解碼、Payload 欄位編解碼、CRC32 校驗、TCP Socket 封裝（`send_all`/`recv_exact`/timeout）、Logger |
+| `common/` | `build/libchatnet.so` | 已完成 | 動態共用函式庫：自訂協定編解碼、Payload 欄位編解碼、CRC32 校驗、TCP Socket 封裝（`send_all`/`recv_exact`/timeout）、Logger |
 | `tests/` | `build/test_protocol`, `build/test_net` | 開發中 | TDD 單元測試 |
 | `docs/` | `packet.md`, `payload.md`, `client_conn.md`, `client_link.md`, `client_chat.md`, `client_command.md`, `client_app.md`, `client_tui.md`, `prompt.md`, `client_main.md`, `server.md`, `net.md`, `log.md`, `session.md`, `db.md` | 已建立 | 協定格式、Server 架構、Socket 封裝、日誌、Session 表與 DB 模組文件 |
 | `server/` | `chat-server` | 開發中 | Master-Worker 多行程架構、IPC 同步、業務邏輯（註冊/登入/心跳）已完成；Writer 批次落盤與聊天室業務待實做 |
@@ -83,7 +83,7 @@ flowchart TB
 ## 建置與測試
 
 ```bash
-# 編譯共用函式庫 (build/libchatnet.a)、server (build/chat-server) 與 client (build/chat-room)
+# 編譯動態共用函式庫 (build/libchatnet.so)、server (build/chat-server) 與 client (build/chat-room)
 # client 需要 ncursesw（Arch：ncurses；Debian/Ubuntu：libncurses-dev）
 make
 
