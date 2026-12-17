@@ -54,7 +54,8 @@ flowchart TB
 | `server/` | `chat-server` | 開發中 | Master-Worker 多行程架構、IPC 同步、業務邏輯（註冊/登入/心跳）已完成；Writer 批次落盤與聊天室業務待實做 |
 | `third_party/sqlite/` | — | 已 vendored | SQLite 3.50.4 amalgamation（零系統依賴建置，見 docs/db.md §2.1） |
 | `client/` | `chat-room` | 已完成 | CLI 入口（狀態查詢、`-r` 註冊、`-l` 登入）與登入後的 ncurses 聊天畫面；聊天室與訊息功能需 server 端實做對應 opcode |
-| `bench/` | `chat-bench` | 規劃中 | 多執行緒壓測工具（≥ 100 連線，統計 req/s 與 avg/p50/p95/p99 延遲） |
+| `bench/` | `build/chat-bench` | 已完成 | 多執行緒壓測工具（複用既有 `client/` 與 `libchatnet.a`，支援 ≥ 100 併發連線與 Throughput/Latency 統計，見 [docs/bench.md](docs/bench.md)） |
+| `scripts/` | `stress_test.sh` | 已完成 | 一鍵自動化壓測腳本（自動啟動 `chat-server`、執行 `chat-bench`、優雅關閉） |
 
 ---
 
@@ -83,7 +84,7 @@ flowchart TB
 ## 建置與測試
 
 ```bash
-# 編譯共用函式庫 (build/libchatnet.a)、server (build/chat-server) 與 client (build/chat-room)
+# 編譯共用函式庫 (build/libchatnet.a)、server (build/chat-server)、client (build/chat-room) 與壓測工具 (build/chat-bench)
 # client 需要 ncursesw（Arch：ncurses；Debian/Ubuntu：libncurses-dev）
 make
 
@@ -97,7 +98,14 @@ make
 ./build/chat-room -l         # 登入後進入聊天畫面（/help 查看指令，/quit 離開）
 ./build/chat-room -h 10.0.0.5 -p 9000 -l
 
-# 編譯並執行單元測試（含黑箱整合測試 test_server_main）
+# 一鍵執行多執行緒併發壓力測試（自動啟動 chat-server → 100 併發連線壓測 → 優雅關閉）
+make stress
+# 或指定連線數 / 訊息數：
+CLIENTS=100 MSGS=10 WORKERS=4 ./scripts/stress_test.sh
+# 亦可對已啟動的 chat-server 直接執行：
+./build/chat-bench -h 127.0.0.1 -p 8888 -n 100 -m 10
+
+# 編譯並執行全部單元與整合測試（含 100 併發壓測測試 test_bench_main）
 make test
 
 # 清除建置產物
