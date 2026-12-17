@@ -25,13 +25,16 @@
 ## 2. 命令列介面
 
 ```text
-用法：build/chat-room [-h host] [-p port] [-r | -l]
+用法：build/chat-room [-h host] [-p port] [-r | -l] [-d] [--log-level level]
 
-  （無 -r/-l）  查詢伺服器狀態（線上人數、聊天室數、總請求數）
-  -r          註冊新帳號
-  -l          登入
-  -h host     伺服器位址（IPv4/IPv6/主機名，預設 127.0.0.1）
-  -p port     伺服器埠（1–65535，預設 8888）
+  （無 -r/-l）        查詢伺服器狀態（線上人數、聊天室數、總請求數）
+  -r                 註冊新帳號
+  -l                 登入
+  -h host            伺服器位址（IPv4/IPv6/主機名，預設 127.0.0.1）
+  -p port            伺服器埠（1–65535，預設 8888）
+  -d                 開啟執行期 debug 日誌（等同 --log-level debug）
+  --log-level level  執行期日誌等級：debug|info|warn|error（預設 warn，
+                     未指定時亦可透過環境變數 CHAT_LOG_LEVEL 設定）
 ```
 
 - 未知選項、缺參值、port 非法、`-r` 與 `-l` 同時出現 → usage 印到 stderr，**exit 2**。

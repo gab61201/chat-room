@@ -65,15 +65,15 @@ static void test_set_level(void) {
     FILE *stream = fmemopen(buf, sizeof(buf) - 1, "w");
     assert(stream != NULL);
     assert(log_init(stream, LOG_ERROR) == 0);
-    assert(log_set_level(LOG_DEBUG) == 0);
+    assert(log_set_level(LOG_INFO) == 0);
 
-    log_msg(LOG_DEBUG, "now visible");
+    log_msg(LOG_INFO, "now visible");
     fflush(stream);
     assert(strstr(buf, "now visible") != NULL);
 
     assert(log_set_level(LOG_ERROR) == 0);
     long len_before = ftell(stream);
-    log_msg(LOG_DEBUG, "hidden again");
+    log_msg(LOG_INFO, "hidden again");
     fflush(stream);
     assert(ftell(stream) == len_before);
     fclose(stream);
@@ -108,12 +108,54 @@ static void test_default_stderr(void) {
     log_msg(LOG_INFO, "default stream does not crash");
 }
 
+static void test_parse_level(void) {
+    LogLevel lv = LOG_ERROR;
+    assert(log_parse_level("debug", &lv) == 0 && lv == LOG_DEBUG);
+    assert(log_parse_level("INFO", &lv) == 0 && lv == LOG_INFO);
+    assert(log_parse_level("Warn", &lv) == 0 && lv == LOG_WARN);
+    assert(log_parse_level("ERROR", &lv) == 0 && lv == LOG_ERROR);
+
+    lv = LOG_INFO;
+    assert(log_parse_level("trace", &lv) == -1 && lv == LOG_INFO);
+    assert(log_parse_level("", &lv) == -1 && lv == LOG_INFO);
+    assert(log_parse_level(NULL, &lv) == -1 && lv == LOG_INFO);
+    assert(log_parse_level("debug", NULL) == -1);
+}
+
+static void test_compile_time_debug(void) {
+    char buf[256];
+    FILE *stream = fmemopen(buf, sizeof(buf) - 1, "w");
+    assert(stream != NULL);
+    assert(log_init(stream, LOG_DEBUG) == 0);
+
+    int side_effect = 0;
+    LOG_DEBUG_MSG("macro debug %d", ++side_effect);
+    log_msg(LOG_DEBUG, "direct debug");
+    fflush(stream);
+    size_t len = ftell(stream);
+    buf[len] = '\0';
+
+#if LOG_COMPILE_DEBUG
+    assert(log_debug_compiled() == 1);
+    assert(side_effect == 1);
+    assert(strstr(buf, "macro debug 1") != NULL);
+    assert(strstr(buf, "direct debug") != NULL);
+#else
+    assert(log_debug_compiled() == 0);
+    assert(side_effect == 0);
+    assert(len == 0);
+#endif
+    fclose(stream);
+}
+
 int main(void) {
     test_output_format();
     test_level_filtering();
     test_set_level();
     test_invalid_args();
     test_default_stderr();
+    test_parse_level();
+    test_compile_time_debug();
     printf("All log tests passed.\n");
     return 0;
 }
