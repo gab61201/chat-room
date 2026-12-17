@@ -4,7 +4,7 @@
 以及各項設計取捨與**待實做時定案的決策清單**。
 
 封包的 wire format（Header 欄位、OpCode、Payload 序列化）不在本文件，見 [packet.md](packet.md)。
-功能需求與界面見 [../DESIGN.md](../DESIGN.md)。
+專案總覽與建置測試見 [../README.md](../README.md)。
 
 ---
 
@@ -72,8 +72,9 @@ master 端讓 Worker 因 EOF 退出，再以阻塞 `waitpid` 回收（Worker 卡
 派 fd 後.close 自己那份；Master 維護 `assigned[]`，Worker UDS master 端全部入 epoll：
 事件②（`WORKER_MSG_CONNECTIONS_CLOSED`）扣配額、事件③（EOF/硬錯誤）重置配額並標記
 死亡（pid 留給 `master_stop` 統一回收，Worker 重生留待後續單位）；全員額滿時將
-`listen_fd` 移出 epoll（靠 backlog 擋新連線），計額回落後重新加回。廣播路由仍留待
-後續單位；client 位元組由 Worker 讀取後目前一律丟棄。
+`listen_fd` 移出 epoll（靠 backlog 擋新連線），計額回落後重新加回。跨 Worker 廣播路由
+（[broadcast.md](broadcast.md)）、Worker 業務派發（[dispatch.md](dispatch.md)）與獨立
+Writer 批次寫入（[writer.md](writer.md)）均已完成整合。
 
 ### 2.2 派發的是 fd，不是封包資料
 
