@@ -35,7 +35,7 @@ TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/t
 
 .PHONY: all test clean
 
-all: $(LIB_NAME) $(BUILD_DIR)/chat-server $(BUILD_DIR)/chat-room $(BUILD_DIR)/chat-bench
+all: $(LIB_NAME) $(BUILD_DIR)/chat-server $(BUILD_DIR)/chat-room $(BUILD_DIR)/chat-bench $(BUILD_DIR)/robustness-demo
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -133,6 +133,9 @@ $(BUILD_DIR)/bench_stats.o: bench/src/stats.c | $(BUILD_DIR)
 
 $(BUILD_DIR)/chat-bench: bench/src/main.c $(BUILD_DIR)/bench_stats.o $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ibench/include $< $(BUILD_DIR)/bench_stats.o $(LIB_LINK) $(LDFLAGS) -lm -pthread -o $@
+
+$(BUILD_DIR)/robustness-demo: bench/src/robustness_demo.c $(BUILD_DIR)/third_party_sqlite.o $(BUILD_DIR)/chat-server $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(THIRD_PARTY_DIR) $< $(BUILD_DIR)/third_party_sqlite.o $(LIB_LINK) $(LDFLAGS) -lm -ldl -pthread -o $@
 
 $(BUILD_DIR)/test_bench_stats: tests/test_bench_stats.c $(BUILD_DIR)/bench_stats.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ibench/include $< $(BUILD_DIR)/bench_stats.o $(LDFLAGS) -lm -o $@
