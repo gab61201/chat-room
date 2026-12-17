@@ -48,12 +48,12 @@ flowchart TB
 
 | 目錄 / 檔案 | 產出 | 狀態 | 職責 |
 |---|---|---|---|
-| `common/` | `build/libchatnet.a` | 已完成 | 共用函式庫：自訂協定編解碼、CRC32 校驗、TCP Socket 封裝（`send_all`/`recv_exact`/timeout）、Logger |
+| `common/` | `build/libchatnet.a` | 已完成 | 共用函式庫：自訂協定編解碼、Payload 欄位編解碼、CRC32 校驗、TCP Socket 封裝（`send_all`/`recv_exact`/timeout）、Logger |
 | `tests/` | `build/test_protocol`, `build/test_net` | 開發中 | TDD 單元測試 |
-| `docs/` | `packet.md`, `server.md`, `net.md`, `log.md`, `session.md`, `db.md` | 已建立 | 協定格式、Server 架構、Socket 封裝、日誌、Session 表與 DB 模組文件 |
+| `docs/` | `packet.md`, `payload.md`, `client_conn.md`, `client_link.md`, `client_chat.md`, `client_command.md`, `client_app.md`, `client_tui.md`, `prompt.md`, `client_main.md`, `server.md`, `net.md`, `log.md`, `session.md`, `db.md` | 已建立 | 協定格式、Server 架構、Socket 封裝、日誌、Session 表與 DB 模組文件 |
 | `server/` | `chat-server` | 開發中 | Master-Worker 多行程架構、IPC 同步、業務邏輯（註冊/登入/心跳）已完成；Writer 批次落盤與聊天室業務待實做 |
 | `third_party/sqlite/` | — | 已 vendored | SQLite 3.50.4 amalgamation（零系統依賴建置，見 docs/db.md §2.1） |
-| `client/` | `chat-room` | 規劃中 | CLI 入口（狀態查詢、`-r` 註冊、`-l` 登入）與多執行緒 TUI 聊天介面 |
+| `client/` | `chat-room` | 已完成 | CLI 入口（狀態查詢、`-r` 註冊、`-l` 登入）與登入後的 ncurses 聊天畫面；聊天室與訊息功能需 server 端實做對應 opcode |
 | `bench/` | `chat-bench` | 規劃中 | 多執行緒壓測工具（≥ 100 連線，統計 req/s 與 avg/p50/p95/p99 延遲） |
 
 ---
@@ -83,12 +83,19 @@ flowchart TB
 ## 建置與測試
 
 ```bash
-# 編譯共用函式庫 (build/libchatnet.a) 與 server (build/chat-server)
+# 編譯共用函式庫 (build/libchatnet.a)、server (build/chat-server) 與 client (build/chat-room)
+# client 需要 ncursesw（Arch：ncurses；Debian/Ubuntu：libncurses-dev）
 make
 
 # 啟動 server（預設 0.0.0.0:8888、Worker 數 = CPU 核心數）
 ./build/chat-server
 ./build/chat-server -p 9000 -w 4   # 自訂埠與 Worker 數
+
+# 啟動 client（預設連 127.0.0.1:8888）
+./build/chat-room            # 查詢伺服器狀態
+./build/chat-room -r         # 註冊（互動式輸入帳號、密碼、顯示名稱）
+./build/chat-room -l         # 登入後進入聊天畫面（/help 查看指令，/quit 離開）
+./build/chat-room -h 10.0.0.5 -p 9000 -l
 
 # 編譯並執行單元測試（含黑箱整合測試 test_server_main）
 make test

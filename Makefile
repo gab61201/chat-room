@@ -15,7 +15,7 @@ THIRD_PARTY_DIR := third_party/sqlite
 # Vendored amalgamation: build it without -Wall -Wextra -Werror.
 TP_CFLAGS := -std=c11 -O2
 
-COMMON_SRCS := common/src/protocol.c common/src/net.c common/src/log.c
+COMMON_SRCS := common/src/protocol.c common/src/net.c common/src/log.c common/src/payload.c
 COMMON_OBJS := $(patsubst common/src/%.c,$(BUILD_DIR)/common_%.o,$(COMMON_SRCS))
 
 SERVER_SRCS := server/src/shm.c server/src/master.c server/src/worker.c server/src/session.c server/src/db.c server/src/dispatch.c server/src/writer.c
@@ -26,11 +26,14 @@ SERVER_OBJS := $(patsubst server/src/%.c,$(BUILD_DIR)/server_%.o,$(SERVER_SRCS))
 SERVER_TEST_OBJS := $(BUILD_DIR)/server_master.o $(BUILD_DIR)/server_worker.o $(BUILD_DIR)/server_shm.o $(BUILD_DIR)/server_session.o $(BUILD_DIR)/server_db.o $(BUILD_DIR)/server_dispatch.o $(BUILD_DIR)/server_writer.o $(BUILD_DIR)/third_party_sqlite.o $(LIB_NAME)
 SERVER_TEST_LDLIBS := -lcrypt -lm -ldl -pthread
 
-TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_writer $(BUILD_DIR)/test_server_main
+CLIENT_SRCS := client/src/conn.c client/src/prompt.c client/src/link.c client/src/chat.c client/src/command.c client/src/app.c client/src/tui_text.c client/src/tui.c
+CLIENT_OBJS := $(patsubst client/src/%.c,$(BUILD_DIR)/client_%.o,$(CLIENT_SRCS))
+
+TEST_BINS := $(BUILD_DIR)/test_protocol $(BUILD_DIR)/test_payload $(BUILD_DIR)/test_conn $(BUILD_DIR)/test_prompt $(BUILD_DIR)/test_link $(BUILD_DIR)/test_chat $(BUILD_DIR)/test_command $(BUILD_DIR)/test_app $(BUILD_DIR)/test_tui_text $(BUILD_DIR)/test_net $(BUILD_DIR)/test_log $(BUILD_DIR)/test_shm $(BUILD_DIR)/test_master $(BUILD_DIR)/test_worker $(BUILD_DIR)/test_session $(BUILD_DIR)/test_db $(BUILD_DIR)/test_dispatch $(BUILD_DIR)/test_writer $(BUILD_DIR)/test_server_main $(BUILD_DIR)/test_client_main $(BUILD_DIR)/test_client_tui
 
 .PHONY: all test clean
 
-all: $(LIB_NAME) $(BUILD_DIR)/chat-server
+all: $(LIB_NAME) $(BUILD_DIR)/chat-server $(BUILD_DIR)/chat-room
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -43,6 +46,46 @@ $(LIB_NAME): $(COMMON_OBJS)
 
 $(BUILD_DIR)/server_%.o: server/src/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -Iserver/include -c $< -o $@
+
+$(BUILD_DIR)/client_%.o: client/src/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Iclient/include -c $< -o $@
+
+# The chat-room binary: entry point + client objects + libchatnet.
+$(BUILD_DIR)/chat-room: client/src/main.c $(CLIENT_OBJS) $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(CLIENT_OBJS) $(LIB_NAME) $(LDFLAGS) -lncursesw -pthread -o $@
+
+# Black-box test of the chat screen: runs chat-room in a pseudo-terminal.
+$(BUILD_DIR)/test_client_tui: tests/test_client_tui.c $(BUILD_DIR)/chat-room $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -lutil -o $@
+
+# Black-box test: execs chat-room (and chat-server), links only libchatnet.
+$(BUILD_DIR)/test_client_main: tests/test_client_main.c $(BUILD_DIR)/chat-room $(BUILD_DIR)/chat-server $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_conn: tests/test_conn.c $(BUILD_DIR)/client_conn.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_conn.o $(LIB_NAME) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_prompt: tests/test_prompt.c $(BUILD_DIR)/client_prompt.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_prompt.o $(LDFLAGS) -o $@
+
+# Receiver thread: needs conn + libchatnet and pthreads.
+$(BUILD_DIR)/test_link: tests/test_link.c $(BUILD_DIR)/client_link.o $(BUILD_DIR)/client_conn.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_link.o $(BUILD_DIR)/client_conn.o $(LIB_NAME) $(LDFLAGS) -pthread -o $@
+
+# Chat wrappers run over a real link.
+$(BUILD_DIR)/test_chat: tests/test_chat.c $(BUILD_DIR)/client_chat.o $(BUILD_DIR)/client_link.o $(BUILD_DIR)/client_conn.o $(LIB_NAME) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_chat.o $(BUILD_DIR)/client_link.o $(BUILD_DIR)/client_conn.o $(LIB_NAME) $(LDFLAGS) -pthread -o $@
+
+$(BUILD_DIR)/test_command: tests/test_command.c $(BUILD_DIR)/client_command.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_command.o $(LDFLAGS) -o $@
+
+# App layer: everything in the client except the entry point and prompt.
+APP_TEST_OBJS := $(BUILD_DIR)/client_app.o $(BUILD_DIR)/client_command.o $(BUILD_DIR)/client_chat.o $(BUILD_DIR)/client_link.o $(BUILD_DIR)/client_conn.o $(LIB_NAME)
+$(BUILD_DIR)/test_app: tests/test_app.c $(APP_TEST_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(APP_TEST_OBJS) $(LDFLAGS) -pthread -o $@
+
+$(BUILD_DIR)/test_tui_text: tests/test_tui_text.c $(BUILD_DIR)/client_tui_text.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iclient/include $< $(BUILD_DIR)/client_tui_text.o $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_NAME) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_NAME) $(LDFLAGS) -o $@
@@ -88,6 +131,14 @@ $(BUILD_DIR)/test_server_main: tests/test_server_main.c $(BUILD_DIR)/chat-server
 
 test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_protocol
+	./$(BUILD_DIR)/test_payload
+	./$(BUILD_DIR)/test_conn
+	./$(BUILD_DIR)/test_prompt
+	./$(BUILD_DIR)/test_link
+	./$(BUILD_DIR)/test_chat
+	./$(BUILD_DIR)/test_command
+	./$(BUILD_DIR)/test_app
+	./$(BUILD_DIR)/test_tui_text
 	./$(BUILD_DIR)/test_net
 	./$(BUILD_DIR)/test_log
 	./$(BUILD_DIR)/test_shm
@@ -98,6 +149,8 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_dispatch
 	./$(BUILD_DIR)/test_writer
 	./$(BUILD_DIR)/test_server_main
+	./$(BUILD_DIR)/test_client_main
+	./$(BUILD_DIR)/test_client_tui
 
 clean:
 	rm -rf $(BUILD_DIR)
