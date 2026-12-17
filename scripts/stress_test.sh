@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # One-command stress test runner:
-# Builds and launches the existing chat-server, runs the multi-threaded
-# chat-bench (which reuses existing client/ + libchatnet.a) with >= 100
-# concurrent connections, then gracefully shuts down chat-server.
+# Builds and launches the existing chat-server in an isolated temporary
+# working directory (so its ./build/chat.db never touches the repo's DB),
+# runs the multi-threaded chat-bench with >= 100 concurrent connections,
+# then gracefully shuts down chat-server and deletes all generated data.
 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-18888}"
@@ -20,7 +21,9 @@ if [[ ! -x ./build/chat-server || ! -x ./build/chat-bench ]]; then
     make build/chat-server build/chat-bench
 fi
 
-SERVER_LOG="$(mktemp /tmp/chat-server-stress.XXXXXX.log)"
+TMP_WORKDIR="$(mktemp -d /tmp/chat-stress.XXXXXX)"
+mkdir -p "$TMP_WORKDIR/build"
+SERVER_LOG="$TMP_WORKDIR/server.log"
 SERVER_PID=""
 
 cleanup() {
@@ -29,12 +32,15 @@ cleanup() {
         kill -INT "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
     fi
-    rm -f "$SERVER_LOG"
+    rm -rf "$TMP_WORKDIR"
 }
 trap cleanup EXIT INT TERM
 
-echo "[stress_test] Starting ./build/chat-server -h $HOST -p $PORT -w $WORKERS ..."
-./build/chat-server -h "$HOST" -p "$PORT" -w "$WORKERS" >"$SERVER_LOG" 2>&1 &
+echo "[stress_test] Starting ./build/chat-server -h $HOST -p $PORT -w $WORKERS (isolated DB in $TMP_WORKDIR/build/chat.db) ..."
+(
+    cd "$TMP_WORKDIR"
+    exec "$ROOT_DIR/build/chat-server" -h "$HOST" -p "$PORT" -w "$WORKERS"
+) >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 # Wait until server prints listening message or exits early.
