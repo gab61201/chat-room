@@ -1,5 +1,6 @@
 CC      := gcc
-CFLAGS  := -std=c11 -Wall -Wextra -Werror -O2 -Icommon/include
+DEBUG   ?= 1
+CFLAGS  := -std=c11 -Wall -Wextra -Werror -O2 -DLOG_COMPILE_DEBUG=$(DEBUG) -Icommon/include
 LDFLAGS :=
 
 BUILD_DIR := build

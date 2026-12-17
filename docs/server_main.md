@@ -23,13 +23,16 @@
 ## 2. 命令列介面
 
 ```text
-用法：build/chat-server [-h host] [-p port] [-w workers] [-c cap]
+用法：build/chat-server [-h host] [-p port] [-w workers] [-c cap] [-d] [--log-level level]
 
-  -h host    監聽位址（IPv4 點分字串，預設 0.0.0.0）
-  -p port    監聽埠（1–65535，預設 8888）
-  -w workers Worker 數（>0 指定；預設 0 = CPU 核心數，server.md §2.5）
-  -c cap     每 Worker 連線上限（>0 指定；預設 0 = 自動
-             min(4096, RLIMIT_NOFILE − 32)，server.md §2.5）
+  -h host            監聽位址（IPv4 點分字串，預設 0.0.0.0）
+  -p port            監聽埠（1–65535，預設 8888）
+  -w workers         Worker 數（>0 指定；預設 0 = CPU 核心數，server.md §2.5）
+  -c cap             每 Worker 連線上限（>0 指定；預設 0 = 自動
+                     min(4096, RLIMIT_NOFILE − 32)，server.md §2.5）
+  -d                 開啟執行期 debug 日誌（等同 --log-level debug）
+  --log-level level  執行期日誌等級：debug|info|warn|error（預設 info，
+                     未指定時亦可透過環境變數 CHAT_LOG_LEVEL 設定）
 ```
 
 - 未知選項、缺參值、port 非法 → 印 usage 到 stderr，**exit 2**。

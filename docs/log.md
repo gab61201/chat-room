@@ -28,7 +28,18 @@ YYYY-MM-DD HH:MM:SS [LEVEL] message
 
 ---
 
-## 2. 等級與過濾
+## 2. 兩層日誌控制（Compile-time + Runtime）
+
+本模組支援 **編譯期（Compile-time）** 與 **執行期（Runtime）** 兩層 Debug Log 控制：
+
+### 2.1 編譯期控制（`LOG_COMPILE_DEBUG`）
+
+由編譯巨集 `LOG_COMPILE_DEBUG` 控制（`Makefile` 透過 `DEBUG=1`／`DEBUG=0` 傳入 `-DLOG_COMPILE_DEBUG=$(DEBUG)`，預設為 `1`）：
+
+- `LOG_COMPILE_DEBUG=1`：編譯進 `LOG_DEBUG` 程式碼，`LOG_DEBUG_MSG(...)` 展開為 `log_msg(LOG_DEBUG, ...)`，是否實際輸出由執行期門檻決定。
+- `LOG_COMPILE_DEBUG=0`：`LOG_DEBUG_MSG(...)` 在前處理階段直接展開為 `((void)0)`（零執行期開銷、不求值參數），且 `log_msg()` 內部對 `LOG_DEBUG` 直接返回；**即使執行期將門檻設為 `LOG_DEBUG`，也不會輸出任何 DEBUG 訊息**。
+
+### 2.2 執行期等級與過濾
 
 `LogLevel` 由低至高排列，`log_msg` 僅在 `level >= min_level` 時輸出：
 
@@ -60,6 +71,25 @@ int log_set_level(LogLevel min_level);
 - **輸入**：新的最低列印等級。
 - **行為**：執行期動態調整過濾門檻（例如除錯模式下把等級降到 `LOG_DEBUG`），不影響輸出串流。
 - **輸出**：成功回傳 `0`；等級非法回傳 `-1` 且不變更狀態。
+
+### `log_parse_level`
+```c
+int log_parse_level(const char *name, LogLevel *out);
+```
+- **輸入**：等級名稱字串 `name`（不區分大小寫，接受 `"debug"`、`"info"`、`"warn"`、`"error"`）與輸出指標 `out`。
+- **輸出**：成功寫入 `*out` 並回傳 `0`；`name` 或 `out` 為 `NULL` 或非合法名稱時回傳 `-1` 且不修改 `*out`。
+
+### `log_debug_compiled`
+```c
+int log_debug_compiled(void);
+```
+- **輸出**：回傳編譯期 `LOG_COMPILE_DEBUG` 狀態（`1` 表示已編入 debug log，`0` 表示已於編譯期關閉）。
+
+### `LOG_DEBUG_MSG`
+```c
+LOG_DEBUG_MSG(fmt, ...);
+```
+- **行為**：編譯期 `LOG_COMPILE_DEBUG != 0` 時展開為 `log_msg(LOG_DEBUG, fmt, ...)`；`LOG_COMPILE_DEBUG == 0` 時展開為 `((void)0)`，不對參數求值。
 
 ### `log_msg`
 ```c

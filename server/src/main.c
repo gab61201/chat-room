@@ -16,12 +16,14 @@
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "用法：%s [-h host] [-p port] [-w workers] [-c cap]\n"
+            "用法：%s [-h host] [-p port] [-w workers] [-c cap] [-d] [--log-level level]\n"
             "\n"
-            "  -h host    監聽位址（IPv4 點分字串，預設 %s）\n"
-            "  -p port    監聽埠（1–65535，預設 %d）\n"
-            "  -w workers Worker 數（>0 指定；預設 0 = CPU 核心數）\n"
-            "  -c cap     每 Worker 連線上限（>0 指定；預設 0 = 自動）\n",
+            "  -h host            監聽位址（IPv4 點分字串，預設 %s）\n"
+            "  -p port            監聽埠（1–65535，預設 %d）\n"
+            "  -w workers         Worker 數（>0 指定；預設 0 = CPU 核心數）\n"
+            "  -c cap             每 Worker 連線上限（>0 指定；預設 0 = 自動）\n"
+            "  -d                 開啟執行期 debug 日誌（等同 --log-level debug）\n"
+            "  --log-level level  執行期日誌等級：debug|info|warn|error（預設 info）\n",
             prog, DEFAULT_HOST, DEFAULT_PORT);
 }
 
@@ -41,7 +43,14 @@ static int parse_uint(const char *s, unsigned long *out) {
 }
 
 int chat_server_main(int argc, char **argv) {
-    log_init(stderr, LOG_INFO);
+    LogLevel log_level = LOG_INFO;
+    const char *env_level = getenv("CHAT_LOG_LEVEL");
+    if (env_level != NULL && *env_level != '\0') {
+        LogLevel parsed;
+        if (log_parse_level(env_level, &parsed) == 0) {
+            log_level = parsed;
+        }
+    }
 
     const char *host = DEFAULT_HOST;
     unsigned long port = DEFAULT_PORT;
@@ -68,11 +77,22 @@ int chat_server_main(int argc, char **argv) {
                 usage(argv[0]);
                 return 2;
             }
+        } else if (strcmp(arg, "-d") == 0) {
+            log_level = LOG_DEBUG;
+        } else if (strcmp(arg, "--log-level") == 0 && i + 1 < argc) {
+            if (log_parse_level(argv[++i], &log_level) != 0) {
+                usage(argv[0]);
+                return 2;
+            }
         } else {
             usage(argv[0]);
             return 2;
         }
     }
+
+    log_init(stderr, log_level);
+    LOG_DEBUG_MSG("chat-server: runtime debug enabled (compile-time=%d, host=%s, port=%lu)",
+                  log_debug_compiled(), host, port);
 
     Master m;
     int rc = master_start(host, (uint16_t)port, (int)workers, (int)cap, &m);
